@@ -440,7 +440,9 @@ fun MealPlannerApp(
         64.dp
     }
 
-    val usesInlineHeader = currentDestination == AppDestination.DISHES
+    val usesInlineHeader = currentDestination == AppDestination.DISHES ||
+        currentDestination == AppDestination.PLANNER ||
+        currentDestination == AppDestination.SHOPPING
     val showUpdateBanner = currentDestination != AppDestination.SETTINGS && (
         updateState is AppUpdateUiState.Available ||
             updateState is AppUpdateUiState.Downloading ||
@@ -523,6 +525,77 @@ fun MealPlannerApp(
                             PlannerScreen(
                                 state = plannerState,
                                 filteredSmartAddDishes = filteredDishes,
+                                headerContent = {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .defaultMinSize(minHeight = 44.dp)
+                                                .padding(top = 8.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = AppDestination.PLANNER.title,
+                                                    style = MaterialTheme.typography.headlineSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = headerContentColor
+                                                )
+                                                if (!plannerGreeting.isNullOrBlank()) {
+                                                    Text(
+                                                        text = plannerGreeting,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    lastPrimaryTab = AppDestination.PLANNER
+                                                    currentDestination = AppDestination.SETTINGS
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Settings,
+                                                    contentDescription = "Einstellungen",
+                                                    tint = headerContentColor
+                                                )
+                                            }
+                                            ChefMiniAvatar(
+                                                displayName = myChefProfile.displayName,
+                                                email = myChefProfile.email,
+                                                stage = myChefProgression.stage,
+                                                level = myChefProgression.level,
+                                                progress = myChefProgression.levelProgress,
+                                                size = 42.dp,
+                                                pulseTrigger = xpPulseTrigger,
+                                                onClick = { showChefProfileSheet = true }
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        HeaderSegmentedToggle(
+                                            firstLabel = "Woche",
+                                            secondLabel = "Tag",
+                                            isFirstSelected = plannerState.viewMode == PlannerViewMode.WEEK,
+                                            onSelectFirst = { plannerViewModel.setViewMode(PlannerViewMode.WEEK) },
+                                            onSelectSecond = { plannerViewModel.setViewMode(PlannerViewMode.DAY) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        AnimatedVisibility(visible = showUpdateBanner) {
+                                            UpdateAvailableBanner(
+                                                updateState = updateState,
+                                                onStartUpdate = { appUpdateViewModel.startUpdate(context) },
+                                                onOpenUnknownSourcesSettings = {
+                                                    appUpdateViewModel.openUnknownSourcesSettings(context)
+                                                },
+                                                onDismiss = appUpdateViewModel::dismissBanner,
+                                                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                                            )
+                                        }
+                                    }
+                                },
                                 onPreviousWeek = plannerViewModel::previousWeek,
                                 onNextWeek = plannerViewModel::nextWeek,
                                 onJumpToToday = plannerViewModel::jumpToToday,
@@ -576,6 +649,71 @@ fun MealPlannerApp(
 
                         AppDestination.SHOPPING -> ShoppingScreen(
                             state = shoppingState,
+                            headerContent = {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .defaultMinSize(minHeight = 44.dp)
+                                            .padding(top = 8.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = AppDestination.SHOPPING.title,
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = headerContentColor,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                lastPrimaryTab = AppDestination.SHOPPING
+                                                currentDestination = AppDestination.SETTINGS
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Settings,
+                                                contentDescription = "Einstellungen",
+                                                tint = headerContentColor
+                                            )
+                                        }
+                                        ChefMiniAvatar(
+                                            displayName = myChefProfile.displayName,
+                                            email = myChefProfile.email,
+                                            stage = myChefProgression.stage,
+                                            level = myChefProgression.level,
+                                            progress = myChefProgression.levelProgress,
+                                            size = 42.dp,
+                                            pulseTrigger = xpPulseTrigger,
+                                            onClick = { showChefProfileSheet = true }
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    HeaderSegmentedToggle(
+                                        firstLabel = "Liste",
+                                        secondLabel = if (shoppingState.pantryInventory.isNotEmpty()) {
+                                            "Vorrat (${shoppingState.pantryInventory.size})"
+                                        } else {
+                                            "Vorrat"
+                                        },
+                                        isFirstSelected = shoppingState.viewMode == ShoppingViewMode.LIST,
+                                        onSelectFirst = { shoppingViewModel.setViewMode(ShoppingViewMode.LIST) },
+                                        onSelectSecond = { shoppingViewModel.setViewMode(ShoppingViewMode.PANTRY) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    AnimatedVisibility(visible = showUpdateBanner) {
+                                        UpdateAvailableBanner(
+                                            updateState = updateState,
+                                            onStartUpdate = { appUpdateViewModel.startUpdate(context) },
+                                            onOpenUnknownSourcesSettings = {
+                                                appUpdateViewModel.openUnknownSourcesSettings(context)
+                                            },
+                                            onDismiss = appUpdateViewModel::dismissBanner,
+                                            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                                        )
+                                    }
+                                }
+                            },
                             focusManualInputTrigger = focusShoppingManualTrigger,
                             onPreviousWeek = shoppingViewModel::previousWeek,
                             onNextWeek = shoppingViewModel::nextWeek,

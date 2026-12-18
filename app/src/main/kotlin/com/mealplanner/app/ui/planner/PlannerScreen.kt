@@ -89,6 +89,9 @@ import com.mealplanner.app.ui.common.PastelTagChip
 import com.mealplanner.app.ui.common.collapsingHeader
 import com.mealplanner.app.ui.common.dishSharedHeroSource
 import com.mealplanner.app.ui.cooking.CookingModeDialog
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import com.mealplanner.app.ui.navigation.LocalFloatingHeaderPadding
 import com.mealplanner.app.ui.navigation.LocalFloatingNavBarPadding
 import com.mealplanner.app.ui.dishes.DishDetailBottomSheet
@@ -102,6 +105,7 @@ import kotlin.math.roundToInt
 fun PlannerScreen(
     state: PlannerUiState,
     filteredSmartAddDishes: List<Dish>,
+    headerContent: (@Composable () -> Unit)? = null,
     headerCollapsedFraction: Float = 0f,
     onWeekHeaderMeasured: (Int) -> Unit = {},
     onPreviousWeek: () -> Unit,
@@ -211,6 +215,7 @@ fun PlannerScreen(
     }
 
     val headerTopPadding = LocalFloatingHeaderPadding.current
+    val statusBarTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
 
     Box(modifier = modifier.fillMaxSize()) {
         AnimatedContent(
@@ -223,6 +228,8 @@ fun PlannerScreen(
                     state = state,
                     today = today,
                     isCurrentWeek = isCurrentWeek,
+                    headerContent = headerContent,
+                    statusBarTopPadding = statusBarTopPadding,
                     headerTopPadding = headerTopPadding,
                     onPreviousWeek = onPreviousWeek,
                     onNextWeek = onNextWeek,
@@ -247,7 +254,14 @@ fun PlannerScreen(
                 )
 
                 PlannerViewMode.DAY -> Column(modifier = Modifier.fillMaxSize()) {
-                    Spacer(modifier = Modifier.height(headerTopPadding))
+                    if (headerContent != null) {
+                        Spacer(modifier = Modifier.height(statusBarTopPadding))
+                        Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                            headerContent()
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.height(headerTopPadding))
+                    }
                     WeekHeaderBar(
                         weekStart = state.selectedWeekStart,
                         showTodayButton = !isCurrentWeek,
@@ -627,6 +641,8 @@ private fun WeekOverviewContent(
     state: PlannerUiState,
     today: LocalDate,
     isCurrentWeek: Boolean,
+    headerContent: (@Composable () -> Unit)?,
+    statusBarTopPadding: androidx.compose.ui.unit.Dp,
     headerTopPadding: androidx.compose.ui.unit.Dp,
     onPreviousWeek: () -> Unit,
     onNextWeek: () -> Unit,
@@ -650,11 +666,16 @@ private fun WeekOverviewContent(
         contentPadding = PaddingValues(
             start = 16.dp,
             end = 16.dp,
-            top = 4.dp + headerTopPadding,
+            top = if (headerContent != null) statusBarTopPadding else 4.dp + headerTopPadding,
             bottom = 24.dp + floatingBarBottom
         ),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (headerContent != null) {
+            item(key = "planner-app-header") {
+                headerContent()
+            }
+        }
         item(key = "week-header-bar") {
             WeekHeaderBar(
                 weekStart = state.selectedWeekStart,

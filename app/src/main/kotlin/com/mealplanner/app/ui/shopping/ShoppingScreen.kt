@@ -97,6 +97,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import com.mealplanner.app.ui.navigation.LocalFloatingHeaderPadding
 import com.mealplanner.app.ui.navigation.LocalFloatingNavBarPadding
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -127,6 +130,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun ShoppingScreen(
     state: ShoppingUiState,
+    headerContent: (@Composable () -> Unit)? = null,
     focusManualInputTrigger: Int = 0,
     nestedScrollConnection: NestedScrollConnection? = null,
     onPreviousWeek: () -> Unit,
@@ -247,6 +251,7 @@ fun ShoppingScreen(
     Box(modifier = modifier.fillMaxSize()) {
         val floatingBarBottom = LocalFloatingNavBarPadding.current
         val headerTopPadding = LocalFloatingHeaderPadding.current
+        val statusBarTopPadding = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
 
         AnimatedContent(
             targetState = state.viewMode,
@@ -256,6 +261,8 @@ fun ShoppingScreen(
             when (mode) {
                 ShoppingViewMode.PANTRY -> PantryTabContent(
                     pantryItems = state.pantryInventory,
+                    headerContent = headerContent,
+                    statusBarTopPadding = statusBarTopPadding,
                     headerTopPadding = headerTopPadding,
                     floatingBarBottom = floatingBarBottom,
                     nestedScrollConnection = nestedScrollConnection,
@@ -274,9 +281,19 @@ fun ShoppingScreen(
                                 Modifier
                             }
                         ),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp + headerTopPadding, bottom = 24.dp + floatingBarBottom),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = if (headerContent != null) statusBarTopPadding else 8.dp + headerTopPadding,
+                        bottom = 24.dp + floatingBarBottom
+                    ),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+        if (headerContent != null) {
+            item(key = "shopping-app-header") {
+                headerContent()
+            }
+        }
         item(key = "shopping-header") {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -1407,6 +1424,8 @@ private val pantryUnitOptions = listOf("Dose", "Packung", "Glas", "g", "ml", "St
 @Composable
 private fun PantryTabContent(
     pantryItems: List<PantryItem>,
+    headerContent: (@Composable () -> Unit)?,
+    statusBarTopPadding: androidx.compose.ui.unit.Dp,
     headerTopPadding: androidx.compose.ui.unit.Dp,
     floatingBarBottom: androidx.compose.ui.unit.Dp,
     nestedScrollConnection: NestedScrollConnection?,
@@ -1446,11 +1465,16 @@ private fun PantryTabContent(
         contentPadding = PaddingValues(
             start = 16.dp,
             end = 16.dp,
-            top = 8.dp + headerTopPadding,
+            top = if (headerContent != null) statusBarTopPadding else 8.dp + headerTopPadding,
             bottom = 24.dp + floatingBarBottom
         ),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (headerContent != null) {
+            item(key = "pantry-app-header") {
+                headerContent()
+            }
+        }
         item(key = "pantry-add-card") {
             Surface(
                 shape = RoundedCornerShape(24.dp),
