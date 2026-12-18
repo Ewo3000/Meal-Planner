@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "475310770053",
+    "project_id": "meal-planner-android-app",
+    "storage_bucket": "meal-planner-android-app.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:475310770053:android:cd341287b1d5203eca26ec",
+        "android_client_info": {
+          "package_name": "com.mealplanner.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "475310770053-hh1ihcmjjogqit93ci331p5eqg7jq45k.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.mealplanner.app",
+            "certificate_hash": "3d7eee019a2f0d05c520d2527744e046b5a5e2e1"
+          }
+        },
+        {
+          "client_id": "475310770053-39r02dutk1tg9r76m3vj7g7mtmhjict0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCJfL7UY16NHVpZD0Z_5MuGQXe2PJpmLks"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "475310770053-39r02dutk1tg9r76m3vj7g7mtmhjict0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

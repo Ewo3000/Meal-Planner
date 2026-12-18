@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Calendar Top Binder Pins (Warm White #F5F3EB) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M42.5,28 L42.5,35"
+        android:strokeWidth="4.5"
+        android:strokeColor="#F5F3EB"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M65.5,28 L65.5,35"
+        android:strokeWidth="4.5"
+        android:strokeColor="#F5F3EB"
+        android:strokeLineCap="round" />
+
+    <!-- Rounded Calendar Frame (Warm White #F5F3EB) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M40,34 L68,34 A10,10 0 0 1 78,44 L78,68 A10,10 0 0 1 68,78 L40,78 A10,10 0 0 1 30,68 L30,44 A10,10 0 0 1 40,34 Z"
+        android:strokeWidth="4.5"
+        android:strokeColor="#F5F3EB"
+        android:strokeLineJoin="round" />
+
+    <!-- Calendar Header Divider (Warm White #F5F3EB) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M30,43.5 L78,43.5"
+        android:strokeWidth="4.0"
+        android:strokeColor="#F5F3EB" />
+
+    <!-- Stylized Fork (Deep Forest Green #2D3F31) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37.5,50.5 L37.5,57"
+        android:strokeWidth="2.2"
+        android:strokeColor="#2D3F31"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M40.5,50.5 L40.5,57"
+        android:strokeWidth="2.2"
+        android:strokeColor="#2D3F31"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43.5,50.5 L43.5,57"
+        android:strokeWidth="2.2"
+        android:strokeColor="#2D3F31"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37.5,56.5 Q37.5,60 40.5,60 Q43.5,60 43.5,56.5"
+        android:strokeWidth="2.2"
+        android:strokeColor="#2D3F31"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M40.5,60 L40.5,70.5"
+        android:strokeWidth="3.0"
+        android:strokeColor="#2D3F31"
+        android:strokeLineCap="round" />
+
+    <!-- Stylized Plate (Deep Forest Green #2D3F31) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M50.2,60.5 A9.8,9.8 0 1 0 69.8,60.5 A9.8,9.8 0 1 0 50.2,60.5 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#2D3F31" />
+    <path
+        android:fillColor="#2D3F31"
+        android:pathData="M55.5,60.5 A4.5,4.5 0 1 0 64.5,60.5 A4.5,4.5 0 1 0 55.5,60.5 Z" />
+</vector>

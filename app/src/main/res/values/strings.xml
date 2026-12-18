@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">MealPlanner</string>
+    <string name="widget_name">Wochenplan Heute</string>
+    <string name="widget_description">Zeigt werktags das heutige Abendessen und am Wochenende Frühstück, Mittag- und Abendessen direkt auf dem Homescreen.</string>
+    <string name="weekly_widget_name">Wochenplan Übersicht</string>
+    <string name="weekly_widget_description">Zeigt die gesamte Woche von Montag bis Sonntag kompakt auf einem Blick.</string>
+    <string name="shopping_widget_name">Einkaufsliste</string>
+    <string name="shopping_widget_description">Zeigt offene Einkaufsartikel und ermöglicht direktes Abhaken vom Homescreen.</string>
+</resources>
