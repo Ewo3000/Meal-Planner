@@ -51,8 +51,8 @@ android {
     applicationId = "com.mealplanner.app"
     minSdk = 26
     targetSdk = 37
-    versionCode = 33
-    versionName = "2.0.1"
+    versionCode = 34
+    versionName = "2.1.0"
     buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
     buildConfigField("String", "POLLINATIONS_API_KEY", "\"$pollinationsApiKey\"")
   }

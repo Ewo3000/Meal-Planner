@@ -96,6 +96,7 @@ import com.mealplanner.app.ui.navigation.LocalFloatingHeaderPadding
 import com.mealplanner.app.ui.navigation.LocalFloatingNavBarPadding
 import com.mealplanner.app.ui.dishes.DishDetailBottomSheet
 import com.mealplanner.app.ui.dishes.DishEditorBottomSheet
+import com.mealplanner.app.ui.theme.DishCardTitleTextStyle
 import com.mealplanner.app.ui.theme.resolveDayPillColors
 import kotlinx.coroutines.delay
 import java.time.LocalDate
@@ -921,8 +922,7 @@ private fun WeekdayCompactCard(
                         val displayTitle = if (isLeftover) "Reste: ${dish.name}" else dish.name
                         Text(
                             text = displayTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
+                            style = DishCardTitleTextStyle,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
@@ -1334,8 +1334,7 @@ private fun WeekendPlannedSlotPill(
                         val displayTitle = if (mealSlot?.isLeftover == true) "Reste: ${dish.name}" else dish.name
                         Text(
                             text = displayTitle,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            style = DishCardTitleTextStyle,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis

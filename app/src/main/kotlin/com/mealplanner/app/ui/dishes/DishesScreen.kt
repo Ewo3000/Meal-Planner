@@ -99,6 +99,7 @@ import com.mealplanner.app.ui.common.dishSharedHeroSource
 import com.mealplanner.app.ui.cooking.CookingModeDialog
 import com.mealplanner.app.ui.navigation.LocalFloatingHeaderPadding
 import com.mealplanner.app.ui.navigation.LocalFloatingNavBarPadding
+import com.mealplanner.app.ui.theme.DishCardTitleTextStyle
 import java.time.LocalDate
 import kotlin.math.abs
 
@@ -931,8 +932,7 @@ private fun DishDatabaseCard(
                     ) {
                         Text(
                             text = dish.name,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold,
+                            style = DishCardTitleTextStyle,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
