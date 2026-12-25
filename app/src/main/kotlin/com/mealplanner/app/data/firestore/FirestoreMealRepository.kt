@@ -479,6 +479,48 @@ class FirestoreMealRepository(
     }
 
     override suspend fun awardChefProgress(xpDelta: Int, statField: String?) {
+        if (xpDelta < 0) {
+            reverseChefProgress(
+                xpToDeduct = -xpDelta,
+                statField = statField,
+                statToDeduct = if (!statField.isNullOrBlank()) 1 else 0
+            )
+            return
+        }
+        applyChefProgressDelta(
+            xpDelta = xpDelta,
+            statField = statField,
+            statDelta = if (!statField.isNullOrBlank()) 1 else 0
+        )
+    }
+
+    private fun reverseChefProgress(
+        xpToDeduct: Int,
+        statField: String?,
+        statToDeduct: Int = 1
+    ) {
+        val user = authRepository.getCurrentUserSnapshot() ?: return
+        val currentProfile = chefProfilesState.value.firstOrNull { it.uid == user.uid }
+        val safeDelta = computeSafeReversalDelta(
+            currentProfile = currentProfile,
+            requestedXpDeduction = xpToDeduct,
+            statField = statField,
+            requestedStatDeduction = statToDeduct
+        )
+        if (safeDelta.xpDelta == 0 && safeDelta.statDelta == 0) return
+        applyChefProgressDelta(
+            xpDelta = safeDelta.xpDelta,
+            statField = safeDelta.statField,
+            statDelta = safeDelta.statDelta
+        )
+    }
+
+    private fun applyChefProgressDelta(
+        xpDelta: Int,
+        statField: String?,
+        statDelta: Int
+    ) {
+        if (xpDelta == 0 && (statField.isNullOrBlank() || statDelta == 0)) return
         val user = authRepository.getCurrentUserSnapshot() ?: return
         val now = System.currentTimeMillis()
         val updates = mutableMapOf<String, Any>(
@@ -494,11 +536,12 @@ class FirestoreMealRepository(
         if (xpDelta != 0) {
             updates["xp"] = FieldValue.increment(xpDelta.toLong())
         }
-        if (!statField.isNullOrBlank()) {
-            updates[statField] = FieldValue.increment(1L)
+        if (!statField.isNullOrBlank() && statDelta != 0) {
+            updates[statField] = FieldValue.increment(statDelta.toLong())
         }
         memberProfilesCollection.document(user.uid)
             .set(updates, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override fun retrySync() {
@@ -776,7 +819,7 @@ class FirestoreMealRepository(
 
     override suspend fun clearSlot(date: LocalDate, slot: MealSlotType) {
         val existingPlan = dayPlansState.value[date] ?: return
-        if (slot !in existingPlan.slots) return
+        val existingSlot = existingPlan.slots[slot] ?: return
 
         val now = System.currentTimeMillis()
         val userTag = currentUserTag()
@@ -792,6 +835,14 @@ class FirestoreMealRepository(
                 SetOptions.merge()
             )
             .addOnFailureListener(::handleWriteError)
+
+        if (existingSlot.dishId.isNotBlank()) {
+            if (existingSlot.isLeftover) {
+                reverseChefProgress(ChefXpRewards.LEFTOVER_PLANNED, ChefStatFields.LEFTOVERS_SAVED)
+            } else {
+                reverseChefProgress(ChefXpRewards.MEAL_PLANNED, ChefStatFields.MEALS_PLANNED)
+            }
+        }
     }
 
     override suspend fun swapDays(firstDate: LocalDate, secondDate: LocalDate) {
@@ -984,6 +1035,8 @@ class FirestoreMealRepository(
 
         if (!wasChecked) {
             awardChefProgress(ChefXpRewards.SHOPPING_ITEM_CHECKED, ChefStatFields.SHOPPING_ITEMS_CHECKED)
+        } else {
+            reverseChefProgress(ChefXpRewards.SHOPPING_ITEM_CHECKED, ChefStatFields.SHOPPING_ITEMS_CHECKED)
         }
     }
 
@@ -1466,6 +1519,8 @@ class FirestoreMealRepository(
 
         if (!wasChecked) {
             awardChefProgress(ChefXpRewards.SHOPPING_ITEM_CHECKED, ChefStatFields.SHOPPING_ITEMS_CHECKED)
+        } else {
+            reverseChefProgress(ChefXpRewards.SHOPPING_ITEM_CHECKED, ChefStatFields.SHOPPING_ITEMS_CHECKED)
         }
     }
 
@@ -1610,6 +1665,7 @@ class FirestoreMealRepository(
             uid != myUid && dishVotes[dishId] == SwipeVote.LIKE
         }
         val isNewMatch = vote == SwipeVote.LIKE && myPreviousVote != SwipeVote.LIKE && partnerLiked
+        val brokeExistingMatch = vote != SwipeVote.LIKE && myPreviousVote == SwipeVote.LIKE && partnerLiked
 
         swipeSessionDoc.update(
             mapOf(
@@ -1637,6 +1693,8 @@ class FirestoreMealRepository(
         }
         if (isNewMatch) {
             awardChefProgress(ChefXpRewards.SWIPE_MATCH, ChefStatFields.MATCHES)
+        } else if (brokeExistingMatch) {
+            reverseChefProgress(ChefXpRewards.SWIPE_MATCH, ChefStatFields.MATCHES)
         }
     }
 
@@ -1645,6 +1703,12 @@ class FirestoreMealRepository(
         val myUid = user.uid
         val now = System.currentTimeMillis()
         val userTag = currentUserTag()
+        val currentVotes = swipeSessionState.value.votes
+        val myPreviousVote = currentVotes[myUid]?.get(dishId)
+        val partnerLiked = currentVotes.any { (uid, dishVotes) ->
+            uid != myUid && dishVotes[dishId] == SwipeVote.LIKE
+        }
+        val brokeExistingMatch = myPreviousVote == SwipeVote.LIKE && partnerLiked
 
         swipeSessionDoc.update(
             mapOf(
@@ -1657,6 +1721,9 @@ class FirestoreMealRepository(
             if (firestoreEx?.code != FirebaseFirestoreException.Code.NOT_FOUND) {
                 handleWriteError(error)
             }
+        }
+        if (brokeExistingMatch) {
+            reverseChefProgress(ChefXpRewards.SWIPE_MATCH, ChefStatFields.MATCHES)
         }
     }
 
@@ -1778,6 +1845,44 @@ class FirestoreMealRepository(
     }
 
     companion object {
+        internal data class ChefProgressDelta(
+            val xpDelta: Int,
+            val statField: String?,
+            val statDelta: Int
+        )
+
+        internal fun computeSafeReversalDelta(
+            currentProfile: ChefProfile?,
+            requestedXpDeduction: Int,
+            statField: String?,
+            requestedStatDeduction: Int = 1
+        ): ChefProgressDelta {
+            val profile = currentProfile ?: return ChefProgressDelta(0, null, 0)
+            val safeCurrentXp = profile.xp.coerceAtLeast(0)
+            val clampedXpDeduction = requestedXpDeduction.coerceAtLeast(0).coerceAtMost(safeCurrentXp)
+
+            val clampedStatDeduction = if (!statField.isNullOrBlank() && requestedStatDeduction > 0) {
+                val currentStatValue = when (statField) {
+                    ChefStatFields.MEALS_PLANNED -> profile.mealsPlannedCount
+                    ChefStatFields.LEFTOVERS_SAVED -> profile.leftoversSavedCount
+                    ChefStatFields.MATCHES -> profile.matchesCount
+                    ChefStatFields.RECIPES_CREATED -> profile.recipesCreatedCount
+                    ChefStatFields.SHOPPING_ITEMS_CHECKED -> profile.shoppingItemsCheckedCount
+                    ChefStatFields.COOKING_SESSIONS_COMPLETED -> profile.cookingSessionsCompletedCount
+                    else -> 0
+                }.coerceAtLeast(0)
+                requestedStatDeduction.coerceAtMost(currentStatValue)
+            } else {
+                0
+            }
+
+            return ChefProgressDelta(
+                xpDelta = -clampedXpDeduction,
+                statField = if (clampedStatDeduction > 0) statField else null,
+                statDelta = -clampedStatDeduction
+            )
+        }
+
         internal enum class IncrementalChangeType {
             ADDED,
             MODIFIED,

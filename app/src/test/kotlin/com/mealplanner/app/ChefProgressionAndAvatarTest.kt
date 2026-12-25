@@ -1,8 +1,11 @@
 package com.mealplanner.app
 
 import com.mealplanner.app.data.firestore.FirestoreMappers
+import com.mealplanner.app.data.firestore.FirestoreMealRepository
 import com.mealplanner.app.domain.model.ChefProfile
 import com.mealplanner.app.domain.model.ChefStage
+import com.mealplanner.app.domain.model.ChefStatFields
+import com.mealplanner.app.domain.model.ChefXpRewards
 import com.mealplanner.app.domain.usecase.ChefProgressionUseCase
 import com.mealplanner.app.ui.profile.resolveChefAvatarRes
 import org.junit.Assert.assertEquals
@@ -117,5 +120,109 @@ class ChefProgressionAndAvatarTest {
         val map = FirestoreMappers.chefProfileToFirestoreMap(original)
         val parsed = FirestoreMappers.chefProfileFromFirestoreMap("u1", map)
         assertEquals(original, parsed)
+    }
+
+    @Test
+    fun `computeSafeReversalDelta reverses XP and stat without going negative`() {
+        val profile = ChefProfile(
+            uid = "u1",
+            xp = 120,
+            mealsPlannedCount = 3,
+            leftoversSavedCount = 2,
+            matchesCount = 4,
+            shoppingItemsCheckedCount = 5
+        )
+
+        // Normal shopping uncheck reversal
+        val shoppingReversal = FirestoreMealRepository.computeSafeReversalDelta(
+            currentProfile = profile,
+            requestedXpDeduction = ChefXpRewards.SHOPPING_ITEM_CHECKED,
+            statField = ChefStatFields.SHOPPING_ITEMS_CHECKED
+        )
+        assertEquals(-5, shoppingReversal.xpDelta)
+        assertEquals(ChefStatFields.SHOPPING_ITEMS_CHECKED, shoppingReversal.statField)
+        assertEquals(-1, shoppingReversal.statDelta)
+
+        // Normal match undo reversal
+        val matchReversal = FirestoreMealRepository.computeSafeReversalDelta(
+            currentProfile = profile,
+            requestedXpDeduction = ChefXpRewards.SWIPE_MATCH,
+            statField = ChefStatFields.MATCHES
+        )
+        assertEquals(-20, matchReversal.xpDelta)
+        assertEquals(ChefStatFields.MATCHES, matchReversal.statField)
+        assertEquals(-1, matchReversal.statDelta)
+
+        // Partial clamp when current XP < deduction and stat is already 0 (e.g. partner-planned slot)
+        val lowProfile = ChefProfile(uid = "u1", xp = 10, mealsPlannedCount = 0)
+        val clamped = FirestoreMealRepository.computeSafeReversalDelta(
+            currentProfile = lowProfile,
+            requestedXpDeduction = ChefXpRewards.MEAL_PLANNED,
+            statField = ChefStatFields.MEALS_PLANNED
+        )
+        assertEquals(-10, clamped.xpDelta)
+        assertNull(clamped.statField)
+        assertEquals(0, clamped.statDelta)
+
+        // At zero or null profile -> no further deduction (prevents double-deduction below 0)
+        val zeroProfile = ChefProfile(uid = "u1", xp = 0, shoppingItemsCheckedCount = 0)
+        val atZero = FirestoreMealRepository.computeSafeReversalDelta(
+            currentProfile = zeroProfile,
+            requestedXpDeduction = ChefXpRewards.SHOPPING_ITEM_CHECKED,
+            statField = ChefStatFields.SHOPPING_ITEMS_CHECKED
+        )
+        assertEquals(0, atZero.xpDelta)
+        assertNull(atZero.statField)
+        assertEquals(0, atZero.statDelta)
+
+        val missingProfile = FirestoreMealRepository.computeSafeReversalDelta(
+            currentProfile = null,
+            requestedXpDeduction = ChefXpRewards.SHOPPING_ITEM_CHECKED,
+            statField = ChefStatFields.SHOPPING_ITEMS_CHECKED
+        )
+        assertEquals(0, missingProfile.xpDelta)
+        assertNull(missingProfile.statField)
+        assertEquals(0, missingProfile.statDelta)
+    }
+
+    @Test
+    fun `negative Firestore counters are defensively clamped to zero in mapper and progression`() {
+        val corruptedFirestoreData = mapOf<String, Any?>(
+            "uid" to "u1",
+            "displayName" to "Ewald",
+            "xp" to -45L,
+            "mealsPlannedCount" to -3L,
+            "leftoversSavedCount" to -1L,
+            "matchesCount" to -2L,
+            "recipesCreatedCount" to -4L,
+            "shoppingItemsCheckedCount" to -10L,
+            "cookingSessionsCompletedCount" to -2L
+        )
+        val parsed = FirestoreMappers.chefProfileFromFirestoreMap("u1", corruptedFirestoreData)
+        assertEquals(0, parsed.xp)
+        assertEquals(0, parsed.mealsPlannedCount)
+        assertEquals(0, parsed.leftoversSavedCount)
+        assertEquals(0, parsed.matchesCount)
+        assertEquals(0, parsed.recipesCreatedCount)
+        assertEquals(0, parsed.shoppingItemsCheckedCount)
+        assertEquals(0, parsed.cookingSessionsCompletedCount)
+
+        // Even if constructed directly with negative values in memory, ChefProgressionUseCase clamps all outputs
+        val negativeInMemory = ChefProfile(
+            uid = "u1",
+            xp = -100,
+            mealsPlannedCount = -5,
+            leftoversSavedCount = -2,
+            matchesCount = -3,
+            recipesCreatedCount = -1,
+            shoppingItemsCheckedCount = -8,
+            cookingSessionsCompletedCount = -4
+        )
+        val snapshot = useCase.evaluate(negativeInMemory, partnerProfile = negativeInMemory.copy(uid = "u2"))
+        assertEquals(1, snapshot.level)
+        assertEquals(ChefStage.STAGE_1, snapshot.stage)
+        assertEquals(0, snapshot.xpIntoCurrentLevel)
+        assertEquals(0f, snapshot.levelProgress, 0.0001f)
+        assertTrue(snapshot.badges.all { it.progressCurrent >= 0 })
     }
 }

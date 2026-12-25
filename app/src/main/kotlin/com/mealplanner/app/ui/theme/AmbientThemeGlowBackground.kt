@@ -1,15 +1,11 @@
 package com.mealplanner.app.ui.theme
 
-import android.animation.ValueAnimator
 import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -20,7 +16,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -30,6 +25,8 @@ import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.unit.dp
 import kotlin.math.cos
 import kotlin.math.sin
+
+const val DEFAULT_AMBIENT_GLOW_PHASE = 0.65f
 
 data class AmbientGlowPalette(
     val baseColor: Color,
@@ -80,6 +77,7 @@ fun ambientDarkCardTopHighlightBorder(isDark: Boolean): BorderStroke? = if (isDa
 @Composable
 fun AmbientThemeGlowBackground(
     enabled: Boolean = true,
+    phaseTarget: Float = DEFAULT_AMBIENT_GLOW_PHASE,
     modifier: Modifier = Modifier
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -99,25 +97,16 @@ fun AmbientThemeGlowBackground(
         return
     }
 
-    val animatorsEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
-    val timeState: State<Float> = if (animatorsEnabled) {
-        val infiniteTransition = rememberInfiniteTransition(label = "AmbientGlowTransition")
-        infiniteTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * Math.PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 20_000, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "AmbientGlowPhase"
-        )
-    } else {
-        remember { mutableFloatStateOf(0.65f) }
-    }
+    // One-shot smooth transition when tab/theme changes; settles completely at 0 FPS when idle.
+    val phaseState: State<Float> = animateFloatAsState(
+        targetValue = phaseTarget,
+        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+        label = "AmbientGlowPhase"
+    )
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         AgslAmbientGlowCanvas(
-            timeState = timeState,
+            timeState = phaseState,
             baseColor = baseColor,
             primaryGlow = primaryGlow,
             tertiaryGlow = tertiaryGlow,
@@ -129,7 +118,7 @@ fun AmbientThemeGlowBackground(
         )
     } else {
         RadialFallbackAmbientGlowCanvas(
-            timeState = timeState,
+            timeState = phaseState,
             baseColor = baseColor,
             primaryGlow = primaryGlow,
             tertiaryGlow = tertiaryGlow,

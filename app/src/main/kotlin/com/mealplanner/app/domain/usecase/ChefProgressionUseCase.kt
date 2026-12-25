@@ -12,13 +12,16 @@ class ChefProgressionUseCase {
         return 1 + (safeXp / XP_PER_LEVEL)
     }
 
-    fun resolveStage(level: Int): ChefStage = when {
-        level <= 2 -> ChefStage.STAGE_1
-        level <= 5 -> ChefStage.STAGE_2
-        level <= 9 -> ChefStage.STAGE_3
-        level <= 14 -> ChefStage.STAGE_4
-        level <= 20 -> ChefStage.STAGE_5
-        else -> ChefStage.STAGE_6
+    fun resolveStage(level: Int): ChefStage {
+        val safeLevel = level.coerceAtLeast(1)
+        return when {
+            safeLevel <= 2 -> ChefStage.STAGE_1
+            safeLevel <= 5 -> ChefStage.STAGE_2
+            safeLevel <= 9 -> ChefStage.STAGE_3
+            safeLevel <= 14 -> ChefStage.STAGE_4
+            safeLevel <= 20 -> ChefStage.STAGE_5
+            else -> ChefStage.STAGE_6
+        }
     }
 
     fun evaluate(
@@ -35,8 +38,8 @@ class ChefProgressionUseCase {
         val nextStage = ChefStage.entries.firstOrNull { it.stageNumber == stage.stageNumber + 1 }
         val levelsUntilNextStage = nextStage?.let { (it.minLevel - level).coerceAtLeast(0) }
 
-        val partnerLevel = partnerProfile?.let { calculateLevel(it.xp) } ?: 0
-        val duoProgress = if (partnerProfile != null) minOf(level, partnerLevel) else 0
+        val partnerLevel = partnerProfile?.let { calculateLevel(it.xp.coerceAtLeast(0)) } ?: 0
+        val duoProgress = if (partnerProfile != null) minOf(level, partnerLevel).coerceAtLeast(0) else 0
         val duoUnlocked = (partnerProfile != null && level >= 3 && partnerLevel >= 3) ||
             BADGE_DUO_TEAM in profile.unlockedBadgeIds
 
@@ -128,14 +131,15 @@ class ChefProgressionUseCase {
         target: Int,
         persistedUnlocked: List<String>
     ): ChefBadge {
-        val clamped = rawCurrent.coerceIn(0, target)
+        val safeCurrent = rawCurrent.coerceAtLeast(0)
+        val clamped = safeCurrent.coerceIn(0, target)
         return ChefBadge(
             id = id,
             title = title,
             description = description,
             progressCurrent = clamped,
             progressTarget = target,
-            isUnlocked = rawCurrent >= target || id in persistedUnlocked
+            isUnlocked = safeCurrent >= target || id in persistedUnlocked
         )
     }
 

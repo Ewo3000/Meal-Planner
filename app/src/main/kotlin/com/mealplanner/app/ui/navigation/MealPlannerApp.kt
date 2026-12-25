@@ -142,6 +142,8 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private enum class DishDetailSource {
@@ -213,13 +215,6 @@ fun MealPlannerApp(
         factory = ChefProfileViewModel.factory(container)
     )
 
-    val plannerState by plannerViewModel.uiState.collectAsStateWithLifecycle()
-    val shoppingState by shoppingViewModel.uiState.collectAsStateWithLifecycle()
-    val matchState by matchViewModel.uiState.collectAsStateWithLifecycle()
-    val dishesState by dishesViewModel.uiState.collectAsStateWithLifecycle()
-    val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
-    val updateState by appUpdateViewModel.uiState.collectAsStateWithLifecycle()
-    val chefProfileState by chefProfileViewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     DisposableEffect(lifecycleOwner, appUpdateViewModel) {
@@ -356,12 +351,6 @@ fun MealPlannerApp(
     }
 
     val headerContentColor = MaterialTheme.colorScheme.onBackground
-    val currentUser by container.authRepository.currentUser.collectAsStateWithLifecycle(
-        initialValue = container.authRepository.getCurrentUserSnapshot()
-    )
-    val myChefProfile = chefProfileState.myProfile
-    val partnerChefProfile = chefProfileState.partnerProfile
-    val myChefProgression = chefProfileState.progression
 
     var showChefProfileSheet by remember { mutableStateOf(false) }
     var xpPulseTrigger by remember { mutableIntStateOf(0) }
@@ -381,12 +370,6 @@ fun MealPlannerApp(
     var matchConfettiTrigger by remember { mutableIntStateOf(0) }
     val appScope = rememberCoroutineScope()
     val hazeState = rememberHazeState()
-
-    val partnerChefStage = remember(partnerChefProfile, myChefProfile) {
-        partnerChefProfile?.let {
-            container.chefProgressionUseCase.evaluate(it, myChefProfile).stage
-        } ?: ChefStage.STAGE_1
-    }
 
     LaunchedEffect(matchViewModel) {
         matchViewModel.celebrationEvents.collect { event ->
@@ -412,17 +395,6 @@ fun MealPlannerApp(
             }
         }
     }
-    val plannerGreeting = remember(currentUser?.displayName, currentUser?.email, currentDestination) {
-        if (currentDestination == AppDestination.PLANNER) {
-            buildPersonalGreeting(
-                displayName = currentUser?.displayName,
-                email = currentUser?.email,
-                now = LocalDateTime.now()
-            )
-        } else {
-            null
-        }
-    }
 
     var coloredHeaderHeightPx by remember { mutableIntStateOf(0) }
 
@@ -445,13 +417,6 @@ fun MealPlannerApp(
     val usesInlineHeader = currentDestination == AppDestination.DISHES ||
         currentDestination == AppDestination.PLANNER ||
         currentDestination == AppDestination.SHOPPING
-    val showUpdateBanner = currentDestination != AppDestination.SETTINGS && (
-        updateState is AppUpdateUiState.Available ||
-            updateState is AppUpdateUiState.Downloading ||
-            updateState is AppUpdateUiState.ReadyToInstall ||
-            (updateState is AppUpdateUiState.Error &&
-                (updateState as AppUpdateUiState.Error).info != null)
-        )
 
     SharedTransitionLayout(modifier = modifier.fillMaxSize()) {
         CompositionLocalProvider(
@@ -465,8 +430,9 @@ fun MealPlannerApp(
                 .fillMaxSize()
                 .hazeSource(state = hazeState)
         ) {
-            AmbientThemeGlowBackground(
-                enabled = settingsState.preferences.ambientGlowEnabled,
+            AmbientGlowBackdropHost(
+                container = container,
+                currentDestination = currentDestination,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -515,459 +481,112 @@ fun MealPlannerApp(
                     }
                 ) {
                     when (destination) {
-                        AppDestination.PLANNER -> {
-                            val filteredDishes = remember(
-                                plannerState.dishes,
-                                plannerState.smartAddQuery,
-                                plannerState.smartAddSelectedTags,
-                                plannerState.smartAddSortOrder
-                            ) {
-                                plannerViewModel.filteredSmartAddDishes(plannerState)
-                            }
-                            PlannerScreen(
-                                state = plannerState,
-                                filteredSmartAddDishes = filteredDishes,
-                                headerContent = {
-                                    Column(modifier = Modifier.fillMaxWidth()) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .defaultMinSize(minHeight = 44.dp)
-                                                .padding(top = 8.dp, bottom = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = AppDestination.PLANNER.title,
-                                                    style = MaterialTheme.typography.headlineSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = headerContentColor
-                                                )
-                                                if (!plannerGreeting.isNullOrBlank()) {
-                                                    Text(
-                                                        text = plannerGreeting,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-                                            IconButton(
-                                                onClick = {
-                                                    lastPrimaryTab = AppDestination.PLANNER
-                                                    currentDestination = AppDestination.SETTINGS
-                                                }
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Settings,
-                                                    contentDescription = "Einstellungen",
-                                                    tint = headerContentColor
-                                                )
-                                            }
-                                            ChefMiniAvatar(
-                                                displayName = myChefProfile.displayName,
-                                                email = myChefProfile.email,
-                                                stage = myChefProgression.stage,
-                                                level = myChefProgression.level,
-                                                progress = myChefProgression.levelProgress,
-                                                size = 42.dp,
-                                                pulseTrigger = xpPulseTrigger,
-                                                onClick = { showChefProfileSheet = true }
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        HeaderSegmentedToggle(
-                                            firstLabel = "Woche",
-                                            secondLabel = "Tag",
-                                            isFirstSelected = plannerState.viewMode == PlannerViewMode.WEEK,
-                                            onSelectFirst = { plannerViewModel.setViewMode(PlannerViewMode.WEEK) },
-                                            onSelectSecond = { plannerViewModel.setViewMode(PlannerViewMode.DAY) },
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        AnimatedVisibility(visible = showUpdateBanner) {
-                                            UpdateAvailableBanner(
-                                                updateState = updateState,
-                                                onStartUpdate = { appUpdateViewModel.startUpdate(context) },
-                                                onOpenUnknownSourcesSettings = {
-                                                    appUpdateViewModel.openUnknownSourcesSettings(context)
-                                                },
-                                                onDismiss = appUpdateViewModel::dismissBanner,
-                                                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
-                                            )
-                                        }
-                                    }
-                                },
-                                onPreviousWeek = plannerViewModel::previousWeek,
-                                onNextWeek = plannerViewModel::nextWeek,
-                                onJumpToToday = plannerViewModel::jumpToToday,
-                                onSelectDayIndex = plannerViewModel::selectDayIndex,
-                                onToggleSlotAccordion = plannerViewModel::toggleSlotAccordion,
-                                onDaySwapTap = plannerViewModel::onDaySwapTap,
-                                onCancelSwap = plannerViewModel::cancelSwap,
-                                onOpenSmartAdd = plannerViewModel::openSmartAdd,
-                                onCloseSmartAdd = plannerViewModel::closeSmartAdd,
-                                onSmartAddQueryChange = plannerViewModel::updateSmartAddQuery,
-                                onSmartAddToggleTag = plannerViewModel::toggleSmartAddTag,
-                                onSmartAddToggleSort = plannerViewModel::toggleSmartAddSortOrder,
-                                onSmartAddPortionMultiplierChange = plannerViewModel::setSmartAddPortionMultiplier,
-                                onToggleDishCraving = { dish -> plannerViewModel.toggleDishCraving(dish.id) },
-                                onAddDishIngredientsToShoppingList = dishesViewModel::addDishIngredientsToShoppingList,
-                                onAssignDish = { dish, cookForTwoDays, multiplier, isLeftover ->
-                                    plannerViewModel.assignDishToActiveSlot(
-                                        dishId = dish.id,
-                                        cookForTwoDays = cookForTwoDays,
-                                        portionMultiplier = multiplier,
-                                        isLeftover = isLeftover
-                                    )
-                                },
-                                onCreateAndAssignDish = plannerViewModel::createAndAssignDishToActiveSlot,
-                                onClearSlot = plannerViewModel::clearSlot,
-                                onUpdateSlotPortionMultiplier = plannerViewModel::updateSlotPortionMultiplier,
-                                onOpenMagicWeek = plannerViewModel::openMagicWeek,
-                                onCloseMagicWeek = plannerViewModel::closeMagicWeek,
-                                onToggleMagicIncludeLeftovers = plannerViewModel::toggleMagicIncludeLeftovers,
-                                onToggleMagicWeekTag = plannerViewModel::toggleMagicWeekTag,
-                                onRerollMagicSlot = plannerViewModel::rerollMagicSlot,
-                                onRerollAllMagicWeek = plannerViewModel::rerollAllMagicWeek,
-                                onApplyMagicWeek = plannerViewModel::applyMagicWeek,
-                                onCopyToNextWeek = plannerViewModel::copyToNextWeek,
-                                onCopyFromPreviousWeek = plannerViewModel::copyFromPreviousWeek,
-                                onStartCooking = plannerViewModel::openCooking,
-                                onCloseCooking = plannerViewModel::closeCooking,
-                                onOpenEditDish = plannerViewModel::openEditDish,
-                                onCloseEditDish = plannerViewModel::closeEditDish,
-                                onSaveEditedDish = plannerViewModel::saveEditedDish,
-                                onDeleteEditedDish = plannerViewModel::deleteEditedDish,
-                                onOpenDishDetail = { dish, sharedKey ->
-                                    activeDetail = ActiveDishDetail(
-                                        dishId = dish.id,
-                                        sharedElementKey = sharedKey,
-                                        source = DishDetailSource.PLANNER
-                                    )
-                                }
-                            )
-                        }
-
-                        AppDestination.SHOPPING -> ShoppingScreen(
-                            state = shoppingState,
-                            headerContent = {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .defaultMinSize(minHeight = 44.dp)
-                                            .padding(top = 8.dp, bottom = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = AppDestination.SHOPPING.title,
-                                            style = MaterialTheme.typography.headlineSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = headerContentColor,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        IconButton(
-                                            onClick = {
-                                                lastPrimaryTab = AppDestination.SHOPPING
-                                                currentDestination = AppDestination.SETTINGS
-                                            }
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Settings,
-                                                contentDescription = "Einstellungen",
-                                                tint = headerContentColor
-                                            )
-                                        }
-                                        ChefMiniAvatar(
-                                            displayName = myChefProfile.displayName,
-                                            email = myChefProfile.email,
-                                            stage = myChefProgression.stage,
-                                            level = myChefProgression.level,
-                                            progress = myChefProgression.levelProgress,
-                                            size = 42.dp,
-                                            pulseTrigger = xpPulseTrigger,
-                                            onClick = { showChefProfileSheet = true }
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    HeaderSegmentedToggle(
-                                        firstLabel = "Liste",
-                                        secondLabel = if (shoppingState.pantryInventory.isNotEmpty()) {
-                                            "Vorrat (${shoppingState.pantryInventory.size})"
-                                        } else {
-                                            "Vorrat"
-                                        },
-                                        isFirstSelected = shoppingState.viewMode == ShoppingViewMode.LIST,
-                                        onSelectFirst = { shoppingViewModel.setViewMode(ShoppingViewMode.LIST) },
-                                        onSelectSecond = { shoppingViewModel.setViewMode(ShoppingViewMode.PANTRY) },
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    AnimatedVisibility(visible = showUpdateBanner) {
-                                        UpdateAvailableBanner(
-                                            updateState = updateState,
-                                            onStartUpdate = { appUpdateViewModel.startUpdate(context) },
-                                            onOpenUnknownSourcesSettings = {
-                                                appUpdateViewModel.openUnknownSourcesSettings(context)
-                                            },
-                                            onDismiss = appUpdateViewModel::dismissBanner,
-                                            modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
-                                        )
-                                    }
-                                }
+                        AppDestination.PLANNER -> PlannerTabContent(
+                            container = container,
+                            plannerViewModel = plannerViewModel,
+                            dishesViewModel = dishesViewModel,
+                            chefProfileViewModel = chefProfileViewModel,
+                            appUpdateViewModel = appUpdateViewModel,
+                            headerContentColor = headerContentColor,
+                            xpPulseTrigger = xpPulseTrigger,
+                            onOpenSettings = {
+                                lastPrimaryTab = AppDestination.PLANNER
+                                currentDestination = AppDestination.SETTINGS
                             },
-                            focusManualInputTrigger = focusShoppingManualTrigger,
-                            onPreviousWeek = shoppingViewModel::previousWeek,
-                            onNextWeek = shoppingViewModel::nextWeek,
-                            onJumpToToday = shoppingViewModel::jumpToCurrentWeek,
-                            onToggleHidePantry = shoppingViewModel::toggleHidePantryItems,
-                            onUpdateCategoryOrder = shoppingViewModel::updateCategoryOrder,
-                            onToggleItemChecked = shoppingViewModel::toggleItemChecked,
-                            onToggleItemAtHome = shoppingViewModel::toggleItemAtHome,
-                            onUpsertPantryItem = shoppingViewModel::upsertPantryItem,
-                            onAdjustPantryQuantity = shoppingViewModel::adjustPantryItemQuantity,
-                            onRemovePantryItem = shoppingViewModel::removePantryItem,
-                            onAddSmartManualInput = shoppingViewModel::addSmartManualInput,
-                            onAddQuickExtra = shoppingViewModel::addQuickExtra,
-                            onAddCustomQuickChip = shoppingViewModel::addCustomQuickAddChip,
-                            onRemoveCustomQuickChip = shoppingViewModel::removeCustomQuickAddChip,
-                            onRemoveManualItem = shoppingViewModel::removeManualItem,
-                            onClearChecked = shoppingViewModel::clearChecked,
-                            onShareList = shoppingViewModel::formatShareText
+                            onOpenChefProfile = { showChefProfileSheet = true },
+                            onOpenDishDetail = { dishId, sharedKey ->
+                                activeDetail = ActiveDishDetail(
+                                    dishId = dishId,
+                                    sharedElementKey = sharedKey,
+                                    source = DishDetailSource.PLANNER
+                                )
+                            }
                         )
 
-                        AppDestination.MATCH -> MatchScreen(
-                            state = matchState,
-                            celebrationEvents = matchViewModel.celebrationEvents,
-                            onSwipeDish = matchViewModel::swipeDish,
-                            onUndoLastSwipe = matchViewModel::undoLastSwipe,
-                            onResetSession = matchViewModel::resetSession,
-                            onSwitchToMatches = { matchViewModel.setViewMode(MatchViewMode.MATCHES) },
-                            onSwitchToSwipe = { matchViewModel.setViewMode(MatchViewMode.SWIPE) },
-                            onSelectTag = matchViewModel::selectTag,
-                            onToggleHideScheduled = matchViewModel::toggleHideScheduledDishes,
-                            onClearFilters = matchViewModel::clearFilters,
-                            onOpenScheduleDialog = matchViewModel::openScheduleDialog,
-                            onCloseScheduleDialog = matchViewModel::closeScheduleDialog,
-                            onScheduleDishToSlot = matchViewModel::scheduleDishToSlot,
-                            onOpenDetail = matchViewModel::openDetail,
-                            onCloseDetail = matchViewModel::closeDetail,
-                            onOpenCooking = matchViewModel::openCooking,
-                            onCloseCooking = matchViewModel::closeCooking,
+                        AppDestination.SHOPPING -> ShoppingTabContent(
+                            shoppingViewModel = shoppingViewModel,
+                            chefProfileViewModel = chefProfileViewModel,
+                            appUpdateViewModel = appUpdateViewModel,
+                            headerContentColor = headerContentColor,
+                            xpPulseTrigger = xpPulseTrigger,
+                            focusManualInputTrigger = focusShoppingManualTrigger,
+                            onOpenSettings = {
+                                lastPrimaryTab = AppDestination.SHOPPING
+                                currentDestination = AppDestination.SETTINGS
+                            },
+                            onOpenChefProfile = { showChefProfileSheet = true }
+                        )
+
+                        AppDestination.MATCH -> MatchTabContent(
+                            matchViewModel = matchViewModel,
                             onEditDish = { dish ->
                                 currentDestination = AppDestination.DISHES
                                 lastPrimaryTab = AppDestination.DISHES
                                 dishesViewModel.openDishEditor(dish)
                             },
-                            onToggleDishCraving = matchViewModel::toggleDishCraving,
-                            onAddDishIngredientsToShoppingList = matchViewModel::addDishIngredientsToShoppingList,
-                            onOpenDishDetail = { dish, sharedKey ->
+                            onOpenDishDetail = { dishId, sharedKey ->
                                 activeDetail = ActiveDishDetail(
-                                    dishId = dish.id,
+                                    dishId = dishId,
                                     sharedElementKey = sharedKey,
                                     source = DishDetailSource.MATCH
                                 )
-                            },
-                            handleCelebrationExternally = true
+                            }
                         )
 
-                        AppDestination.DISHES -> DishesScreen(
-                            state = dishesState,
-                            headerContent = {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .defaultMinSize(minHeight = 44.dp)
-                                            .padding(top = 8.dp, bottom = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = AppDestination.DISHES.title,
-                                            style = MaterialTheme.typography.headlineSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = headerContentColor,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        IconButton(
-                                            onClick = {
-                                                lastPrimaryTab = AppDestination.DISHES
-                                                currentDestination = AppDestination.SETTINGS
-                                            }
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Settings,
-                                                contentDescription = "Einstellungen",
-                                                tint = headerContentColor
-                                            )
-                                        }
-                                        ChefMiniAvatar(
-                                            displayName = myChefProfile.displayName,
-                                            email = myChefProfile.email,
-                                            stage = myChefProgression.stage,
-                                            level = myChefProgression.level,
-                                            progress = myChefProgression.levelProgress,
-                                            size = 42.dp,
-                                            pulseTrigger = xpPulseTrigger,
-                                            onClick = { showChefProfileSheet = true }
-                                        )
-                                    }
-                                    AnimatedVisibility(visible = showUpdateBanner) {
-                                        UpdateAvailableBanner(
-                                            updateState = updateState,
-                                            onStartUpdate = { appUpdateViewModel.startUpdate(context) },
-                                            onOpenUnknownSourcesSettings = {
-                                                appUpdateViewModel.openUnknownSourcesSettings(context)
-                                            },
-                                            onDismiss = appUpdateViewModel::dismissBanner,
-                                            modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
-                                        )
-                                    }
-                                }
+                        AppDestination.DISHES -> DishesTabContent(
+                            dishesViewModel = dishesViewModel,
+                            chefProfileViewModel = chefProfileViewModel,
+                            appUpdateViewModel = appUpdateViewModel,
+                            headerContentColor = headerContentColor,
+                            xpPulseTrigger = xpPulseTrigger,
+                            onOpenSettings = {
+                                lastPrimaryTab = AppDestination.DISHES
+                                currentDestination = AppDestination.SETTINGS
                             },
-                            onQueryChange = dishesViewModel::updateQuery,
-                            onToggleTag = dishesViewModel::toggleTag,
-                            onToggleSortOrder = dishesViewModel::toggleSortOrder,
-                            onToggleFridgeMatchMode = dishesViewModel::toggleFridgeMatchMode,
-                            onToggleFridgeIngredient = dishesViewModel::toggleFridgeIngredient,
-                            onAddCustomFridgeIngredients = dishesViewModel::addCustomFridgeIngredients,
-                            onToggleIncludePantryInFridge = dishesViewModel::toggleIncludePantryInFridge,
-                            onClearFridgeIngredients = dishesViewModel::clearFridgeIngredients,
-                            onRequestAiFridgeSuggestions = dishesViewModel::requestAiFridgeSuggestions,
-                            onAdoptSuggestedRecipe = dishesViewModel::openSuggestedRecipeInEditor,
-                            onScheduleSuggestedRecipe = dishesViewModel::scheduleSuggestedRecipeDirectly,
-                            onOpenUrlImportEditor = dishesViewModel::openUrlImportEditor,
-                            onToggleDishCraving = dishesViewModel::toggleDishCraving,
-                            onAddDishIngredientsToShoppingList = dishesViewModel::addDishIngredientsToShoppingList,
-                            onOpenNewDish = dishesViewModel::openNewDishEditor,
-                            onOpenEditDish = dishesViewModel::openDishEditor,
-                            onCloseEditor = dishesViewModel::closeDishEditor,
-                            onSaveDish = dishesViewModel::saveDish,
-                            onDeleteDish = dishesViewModel::deleteDish,
-                            onOpenScheduleDialog = dishesViewModel::openScheduleDialog,
-                            onCloseScheduleDialog = dishesViewModel::closeScheduleDialog,
-                            onScheduleDishToSlot = dishesViewModel::scheduleDishToSlot,
-                            onOpenCooking = dishesViewModel::openCooking,
-                            onCloseCooking = dishesViewModel::closeCooking,
-                            onOpenDishDetail = { dish, sharedKey ->
+                            onOpenChefProfile = { showChefProfileSheet = true },
+                            onOpenDishDetail = { dishId, sharedKey ->
                                 activeDetail = ActiveDishDetail(
-                                    dishId = dish.id,
+                                    dishId = dishId,
                                     sharedElementKey = sharedKey,
                                     source = DishDetailSource.DISHES
                                 )
                             }
                         )
 
-                        AppDestination.SETTINGS -> SettingsScreen(
-                            state = settingsState,
-                            updateState = updateState,
-                            onSelectThemeMode = settingsViewModel::setThemeMode,
-                            onToggleDynamicColor = settingsViewModel::setUseDynamicColor,
-                            onToggleAmbientGlow = settingsViewModel::setAmbientGlowEnabled,
-                            onToggleShowMacros = settingsViewModel::setShowMacros,
-                            onToggleReminders = { enabled ->
-                                settingsViewModel.setRemindersEnabled(context, enabled)
-                            },
-                            onSelectReminderTime = { hour, minute ->
-                                settingsViewModel.setDailyReminderTime(context, hour, minute)
-                            },
-                            onToggleWeeklyPlanningReminder = { enabled ->
-                                settingsViewModel.setWeeklyPlanningReminderEnabled(context, enabled)
-                            },
-                            onSelectWeeklyPlanningReminderTime = { hour, minute ->
-                                settingsViewModel.setWeeklyPlanningReminderTime(context, hour, minute)
-                            },
-                            onImportSampleDishes = settingsViewModel::importSampleDishes,
-                            onCheckForUpdates = appUpdateViewModel::checkForUpdatesManually,
-                            onStartUpdate = { appUpdateViewModel.startUpdate(context) },
-                            onOpenUnknownSourcesSettings = {
-                                appUpdateViewModel.openUnknownSourcesSettings(context)
-                            },
-                            onSignOutClick = { settingsViewModel.signOut(context) }
+                        AppDestination.SETTINGS -> SettingsTabContent(
+                            settingsViewModel = settingsViewModel,
+                            appUpdateViewModel = appUpdateViewModel
                         )
                     }
                 }
             }
 
-            // Ebene 3: Schwebender transparenter App-Header obenauf (nicht im Gerichte-Tab, dort scrollt er mit)
+            // Ebene 3: Schwebender transparenter App-Header obenauf (nur für Match & Einstellungen)
             if (!usesInlineHeader) {
-                Column(
+                FloatingAppHeaderHost(
+                    currentDestination = currentDestination,
+                    headerContentColor = headerContentColor,
+                    matchViewModel = matchViewModel,
+                    chefProfileViewModel = chefProfileViewModel,
+                    appUpdateViewModel = appUpdateViewModel,
+                    xpPulseTrigger = xpPulseTrigger,
+                    onHeaderHeightChanged = { height ->
+                        if (coloredHeaderHeightPx != height) {
+                            coloredHeaderHeightPx = height
+                        }
+                    },
+                    onBackClick = { currentDestination = lastPrimaryTab },
+                    onSettingsClick = {
+                        lastPrimaryTab = currentDestination
+                        currentDestination = AppDestination.SETTINGS
+                    },
+                    onOpenChefProfile = { showChefProfileSheet = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
                         .align(Alignment.TopCenter)
-                        .onSizeChanged { size ->
-                            if (coloredHeaderHeightPx != size.height) {
-                                coloredHeaderHeightPx = size.height
-                            }
-                        }
-                ) {
-                    ColoredAppHeader(
-                        title = currentDestination.title,
-                        subtitle = plannerGreeting,
-                        headerContentColor = headerContentColor,
-                        showBack = currentDestination == AppDestination.SETTINGS,
-                        showSettings = currentDestination != AppDestination.SETTINGS,
-                        showPlannerSegmented = currentDestination == AppDestination.PLANNER,
-                        viewMode = plannerState.viewMode,
-                        showShoppingSegmented = currentDestination == AppDestination.SHOPPING,
-                        shoppingViewMode = shoppingState.viewMode,
-                        pantryCount = shoppingState.pantryInventory.size,
-                        showMatchSegmented = currentDestination == AppDestination.MATCH,
-                        matchViewMode = matchState.viewMode,
-                        matchCount = matchState.matchedDishes.size,
-                        hasActiveMatchFilters = matchState.selectedTag != null || matchState.hideScheduledDishes,
-                        onToggleMatchFilters = matchViewModel::toggleFilters,
-                        onBackClick = { currentDestination = lastPrimaryTab },
-                        onSettingsClick = {
-                            lastPrimaryTab = currentDestination
-                            currentDestination = AppDestination.SETTINGS
-                        },
-                        chefAvatarContent = {
-                            if (currentDestination != AppDestination.SETTINGS) {
-                                ChefMiniAvatar(
-                                    displayName = myChefProfile.displayName,
-                                    email = myChefProfile.email,
-                                    stage = myChefProgression.stage,
-                                    level = myChefProgression.level,
-                                    progress = myChefProgression.levelProgress,
-                                    size = 42.dp,
-                                    pulseTrigger = xpPulseTrigger,
-                                    onClick = { showChefProfileSheet = true }
-                                )
-                            }
-                        },
-                        onViewModeChange = plannerViewModel::setViewMode,
-                        onShoppingViewModeChange = shoppingViewModel::setViewMode,
-                        onMatchViewModeChange = matchViewModel::setViewMode
-                    )
-
-                    AnimatedVisibility(visible = showUpdateBanner) {
-                        UpdateAvailableBanner(
-                            updateState = updateState,
-                            onStartUpdate = { appUpdateViewModel.startUpdate(context) },
-                            onOpenUnknownSourcesSettings = {
-                                appUpdateViewModel.openUnknownSourcesSettings(context)
-                            },
-                            onDismiss = appUpdateViewModel::dismissBanner,
-                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp)
-                        )
-                    }
-                }
+                )
             }
-        }
-
-        if (showChefProfileSheet) {
-            ChefProfileBottomSheet(
-                myProfile = myChefProfile,
-                partnerProfile = partnerChefProfile,
-                progression = myChefProgression,
-                progressionUseCase = container.chefProgressionUseCase,
-                duoWeekStreak = chefProfileState.duoWeekStreak,
-                sharedMatchesCount = chefProfileState.sharedMatchesCount,
-                sharedCookedCount = chefProfileState.sharedCookedCount,
-                onDismiss = { showChefProfileSheet = false }
-            )
         }
     }
         } // end hazeSource Box
@@ -989,10 +608,10 @@ fun MealPlannerApp(
         exit = fadeOut() + slideOutVertically { it / 2 },
         modifier = Modifier.align(Alignment.BottomCenter)
     ) {
-        FloatingBottomNavigationBar(
+        FloatingBottomNavBarHost(
             currentDestination = currentDestination,
-            shoppingOpenCount = shoppingState.openCount,
-            matchCount = matchState.matchedDishes.size,
+            shoppingViewModel = shoppingViewModel,
+            matchViewModel = matchViewModel,
             hazeState = hazeState,
             onSelectDestination = { destination ->
                 currentDestination = destination
@@ -1009,85 +628,729 @@ fun MealPlannerApp(
         modifier = Modifier.fillMaxSize()
     ) {
         val detail = activeDetail ?: lastShownDetail
-        val detailDish = detail?.let { req ->
-            dishesState.dishesById[req.dishId]
-                ?: plannerState.dishesById[req.dishId]
-                ?: matchState.dishesById[req.dishId]
-        }
-        if (detail != null && detailDish != null) {
-            val pantryKeys = when (detail.source) {
-                DishDetailSource.PLANNER -> plannerState.pantryKeys
-                DishDetailSource.DISHES -> dishesState.pantryKeys
-                DishDetailSource.MATCH -> matchState.pantryKeys
-            }
-            DishDetailOverlay(
-                dish = detailDish,
-                sharedElementKey = detail.sharedElementKey,
+        if (detail != null) {
+            DishDetailOverlayHost(
+                container = container,
+                detail = detail,
+                isOverlayActive = activeDetail != null,
+                submittedShoppingSessionId = submittedShoppingSessionId,
                 animatedVisibilityScope = this@AnimatedVisibility,
-                pantryKeys = pantryKeys,
-                onToggleCraving = {
-                    when (detail.source) {
-                        DishDetailSource.PLANNER -> plannerViewModel.toggleDishCraving(detailDish.id)
-                        DishDetailSource.DISHES -> dishesViewModel.toggleDishCraving(detailDish.id)
-                        DishDetailSource.MATCH -> matchViewModel.toggleDishCraving(detailDish.id)
-                    }
-                },
-                onStartCooking = { factor ->
-                    if (activeDetail == null) return@DishDetailOverlay
-                    activeDetail = null
-                    when (detail.source) {
-                        DishDetailSource.PLANNER -> plannerViewModel.openCooking(detailDish, factor)
-                        DishDetailSource.DISHES -> dishesViewModel.openCooking(detailDish)
-                        DishDetailSource.MATCH -> matchViewModel.openCooking(detailDish)
-                    }
-                },
-                onEditClick = {
-                    if (activeDetail == null) return@DishDetailOverlay
-                    activeDetail = null
-                    when (detail.source) {
-                        DishDetailSource.PLANNER -> plannerViewModel.openEditDish(detailDish)
-                        DishDetailSource.DISHES -> dishesViewModel.openDishEditor(detailDish)
-                        DishDetailSource.MATCH -> {
-                            currentDestination = AppDestination.DISHES
-                            lastPrimaryTab = AppDestination.DISHES
-                            dishesViewModel.openDishEditor(detailDish)
-                        }
-                    }
-                },
-                onScheduleClick = when (detail.source) {
-                    DishDetailSource.PLANNER -> null
-                    DishDetailSource.DISHES -> {
-                        {
-                            if (activeDetail != null) {
-                                activeDetail = null
-                                dishesViewModel.openScheduleDialog(detailDish)
-                            }
-                        }
-                    }
-                    DishDetailSource.MATCH -> {
-                        {
-                            if (activeDetail != null) {
-                                activeDetail = null
-                                matchViewModel.openScheduleDialog(detailDish)
-                            }
-                        }
-                    }
-                },
-                onAddIngredientsToShoppingList = { factor ->
-                    if (activeDetail == null || submittedShoppingSessionId == detail.sessionId) {
-                        return@DishDetailOverlay
-                    }
-                    submittedShoppingSessionId = detail.sessionId
-                    activeDetail = null
-                    when (detail.source) {
-                        DishDetailSource.PLANNER -> dishesViewModel.addDishIngredientsToShoppingList(detailDish, factor)
-                        DishDetailSource.DISHES -> dishesViewModel.addDishIngredientsToShoppingList(detailDish, factor)
-                        DishDetailSource.MATCH -> matchViewModel.addDishIngredientsToShoppingList(detailDish, factor)
-                    }
+                plannerViewModel = plannerViewModel,
+                dishesViewModel = dishesViewModel,
+                matchViewModel = matchViewModel,
+                onMarkShoppingSubmitted = { submittedShoppingSessionId = it },
+                onNavigateToDishesForEdit = { dish ->
+                    currentDestination = AppDestination.DISHES
+                    lastPrimaryTab = AppDestination.DISHES
+                    dishesViewModel.openDishEditor(dish)
                 },
                 onDismiss = { activeDetail = null }
             )
         }
+    }
+
+    // Isolated host for Chef profile sheet, Match celebration, and Level-Up celebration overlays
+    ChefOverlaysHost(
+        container = container,
+        chefProfileViewModel = chefProfileViewModel,
+        showChefProfileSheet = showChefProfileSheet,
+        onDismissChefProfileSheet = { showChefProfileSheet = false },
+        activeMatchCelebration = activeMatchCelebration,
+        lastShownMatchCelebration = lastShownMatchCelebration,
+        matchConfettiTrigger = matchConfettiTrigger,
+        onScheduleMatchedDish = { dish ->
+            activeMatchCelebration = null
+            matchViewModel.openScheduleDialog(dish)
+        },
+        onContinueSwiping = { activeMatchCelebration = null },
+        activeLevelUpEvent = activeLevelUpEvent,
+        onDismissLevelUp = { activeLevelUpEvent = null }
+    )
+    }
+        }
+    }
+}
+
+@Composable
+private fun AmbientGlowBackdropHost(
+    container: AppContainer,
+    currentDestination: AppDestination,
+    modifier: Modifier = Modifier
+) {
+    val ambientGlowEnabledFlow = remember(container) {
+        container.settingsRepository.preferences
+            .map { it.ambientGlowEnabled }
+            .distinctUntilChanged()
+    }
+    val ambientGlowEnabled by ambientGlowEnabledFlow.collectAsStateWithLifecycle(initialValue = true)
+    val phaseTarget = when (currentDestination) {
+        AppDestination.PLANNER -> 0.55f
+        AppDestination.SHOPPING -> 1.15f
+        AppDestination.MATCH -> 1.85f
+        AppDestination.DISHES -> 2.45f
+        AppDestination.SETTINGS -> 0.85f
+    }
+    AmbientThemeGlowBackground(
+        enabled = ambientGlowEnabled,
+        phaseTarget = phaseTarget,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun ChefMiniAvatarHost(
+    chefProfileViewModel: ChefProfileViewModel,
+    xpPulseTrigger: Int,
+    onClick: () -> Unit
+) {
+    val chefState by chefProfileViewModel.uiState.collectAsStateWithLifecycle()
+    ChefMiniAvatar(
+        displayName = chefState.myProfile.displayName,
+        email = chefState.myProfile.email,
+        stage = chefState.progression.stage,
+        level = chefState.progression.level,
+        progress = chefState.progression.levelProgress,
+        size = 42.dp,
+        pulseTrigger = xpPulseTrigger,
+        onClick = onClick
+    )
+}
+
+@Composable
+private fun AppUpdateBannerHost(
+    appUpdateViewModel: AppUpdateViewModel,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val updateState by appUpdateViewModel.uiState.collectAsStateWithLifecycle()
+    val showUpdateBanner = updateState is AppUpdateUiState.Available ||
+        updateState is AppUpdateUiState.Downloading ||
+        updateState is AppUpdateUiState.ReadyToInstall ||
+        (updateState is AppUpdateUiState.Error &&
+            (updateState as AppUpdateUiState.Error).info != null)
+    AnimatedVisibility(visible = showUpdateBanner) {
+        UpdateAvailableBanner(
+            updateState = updateState,
+            onStartUpdate = { appUpdateViewModel.startUpdate(context) },
+            onOpenUnknownSourcesSettings = {
+                appUpdateViewModel.openUnknownSourcesSettings(context)
+            },
+            onDismiss = appUpdateViewModel::dismissBanner,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+private fun PlannerTabContent(
+    container: AppContainer,
+    plannerViewModel: PlannerViewModel,
+    dishesViewModel: DishesViewModel,
+    chefProfileViewModel: ChefProfileViewModel,
+    appUpdateViewModel: AppUpdateViewModel,
+    headerContentColor: Color,
+    xpPulseTrigger: Int,
+    onOpenSettings: () -> Unit,
+    onOpenChefProfile: () -> Unit,
+    onOpenDishDetail: (dishId: String, sharedKey: String) -> Unit
+) {
+    val plannerState by plannerViewModel.uiState.collectAsStateWithLifecycle()
+    val currentUser by container.authRepository.currentUser.collectAsStateWithLifecycle(
+        initialValue = container.authRepository.getCurrentUserSnapshot()
+    )
+    val plannerGreeting = remember(currentUser?.displayName, currentUser?.email) {
+        buildPersonalGreeting(
+            displayName = currentUser?.displayName,
+            email = currentUser?.email,
+            now = LocalDateTime.now()
+        )
+    }
+    val filteredDishes = remember(
+        plannerState.dishes,
+        plannerState.smartAddQuery,
+        plannerState.smartAddSelectedTags,
+        plannerState.smartAddSortOrder
+    ) {
+        plannerViewModel.filteredSmartAddDishes(plannerState)
+    }
+
+    PlannerScreen(
+        state = plannerState,
+        filteredSmartAddDishes = filteredDishes,
+        headerContent = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 44.dp)
+                        .padding(top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = AppDestination.PLANNER.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = headerContentColor
+                        )
+                        if (plannerGreeting.isNotBlank()) {
+                            Text(
+                                text = plannerGreeting,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Einstellungen",
+                            tint = headerContentColor
+                        )
+                    }
+                    ChefMiniAvatarHost(
+                        chefProfileViewModel = chefProfileViewModel,
+                        xpPulseTrigger = xpPulseTrigger,
+                        onClick = onOpenChefProfile
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                HeaderSegmentedToggle(
+                    firstLabel = "Woche",
+                    secondLabel = "Tag",
+                    isFirstSelected = plannerState.viewMode == PlannerViewMode.WEEK,
+                    onSelectFirst = { plannerViewModel.setViewMode(PlannerViewMode.WEEK) },
+                    onSelectSecond = { plannerViewModel.setViewMode(PlannerViewMode.DAY) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                AppUpdateBannerHost(
+                    appUpdateViewModel = appUpdateViewModel,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                )
+            }
+        },
+        onPreviousWeek = plannerViewModel::previousWeek,
+        onNextWeek = plannerViewModel::nextWeek,
+        onJumpToToday = plannerViewModel::jumpToToday,
+        onSelectDayIndex = plannerViewModel::selectDayIndex,
+        onToggleSlotAccordion = plannerViewModel::toggleSlotAccordion,
+        onDaySwapTap = plannerViewModel::onDaySwapTap,
+        onCancelSwap = plannerViewModel::cancelSwap,
+        onOpenSmartAdd = plannerViewModel::openSmartAdd,
+        onCloseSmartAdd = plannerViewModel::closeSmartAdd,
+        onSmartAddQueryChange = plannerViewModel::updateSmartAddQuery,
+        onSmartAddToggleTag = plannerViewModel::toggleSmartAddTag,
+        onSmartAddToggleSort = plannerViewModel::toggleSmartAddSortOrder,
+        onSmartAddPortionMultiplierChange = plannerViewModel::setSmartAddPortionMultiplier,
+        onToggleDishCraving = { dish -> plannerViewModel.toggleDishCraving(dish.id) },
+        onAddDishIngredientsToShoppingList = dishesViewModel::addDishIngredientsToShoppingList,
+        onAssignDish = { dish, cookForTwoDays, multiplier, isLeftover ->
+            plannerViewModel.assignDishToActiveSlot(
+                dishId = dish.id,
+                cookForTwoDays = cookForTwoDays,
+                portionMultiplier = multiplier,
+                isLeftover = isLeftover
+            )
+        },
+        onCreateAndAssignDish = plannerViewModel::createAndAssignDishToActiveSlot,
+        onClearSlot = plannerViewModel::clearSlot,
+        onUpdateSlotPortionMultiplier = plannerViewModel::updateSlotPortionMultiplier,
+        onOpenMagicWeek = plannerViewModel::openMagicWeek,
+        onCloseMagicWeek = plannerViewModel::closeMagicWeek,
+        onToggleMagicIncludeLeftovers = plannerViewModel::toggleMagicIncludeLeftovers,
+        onToggleMagicWeekTag = plannerViewModel::toggleMagicWeekTag,
+        onRerollMagicSlot = plannerViewModel::rerollMagicSlot,
+        onRerollAllMagicWeek = plannerViewModel::rerollAllMagicWeek,
+        onApplyMagicWeek = plannerViewModel::applyMagicWeek,
+        onCopyToNextWeek = plannerViewModel::copyToNextWeek,
+        onCopyFromPreviousWeek = plannerViewModel::copyFromPreviousWeek,
+        onStartCooking = plannerViewModel::openCooking,
+        onCloseCooking = plannerViewModel::closeCooking,
+        onOpenEditDish = plannerViewModel::openEditDish,
+        onCloseEditDish = plannerViewModel::closeEditDish,
+        onSaveEditedDish = plannerViewModel::saveEditedDish,
+        onDeleteEditedDish = plannerViewModel::deleteEditedDish,
+        onOpenDishDetail = { dish, sharedKey -> onOpenDishDetail(dish.id, sharedKey) }
+    )
+}
+
+@Composable
+private fun ShoppingTabContent(
+    shoppingViewModel: ShoppingViewModel,
+    chefProfileViewModel: ChefProfileViewModel,
+    appUpdateViewModel: AppUpdateViewModel,
+    headerContentColor: Color,
+    xpPulseTrigger: Int,
+    focusManualInputTrigger: Int,
+    onOpenSettings: () -> Unit,
+    onOpenChefProfile: () -> Unit
+) {
+    val shoppingState by shoppingViewModel.uiState.collectAsStateWithLifecycle()
+    ShoppingScreen(
+        state = shoppingState,
+        headerContent = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 44.dp)
+                        .padding(top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = AppDestination.SHOPPING.title,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = headerContentColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Einstellungen",
+                            tint = headerContentColor
+                        )
+                    }
+                    ChefMiniAvatarHost(
+                        chefProfileViewModel = chefProfileViewModel,
+                        xpPulseTrigger = xpPulseTrigger,
+                        onClick = onOpenChefProfile
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                HeaderSegmentedToggle(
+                    firstLabel = "Liste",
+                    secondLabel = if (shoppingState.pantryInventory.isNotEmpty()) {
+                        "Vorrat (${shoppingState.pantryInventory.size})"
+                    } else {
+                        "Vorrat"
+                    },
+                    isFirstSelected = shoppingState.viewMode == ShoppingViewMode.LIST,
+                    onSelectFirst = { shoppingViewModel.setViewMode(ShoppingViewMode.LIST) },
+                    onSelectSecond = { shoppingViewModel.setViewMode(ShoppingViewMode.PANTRY) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                AppUpdateBannerHost(
+                    appUpdateViewModel = appUpdateViewModel,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                )
+            }
+        },
+        focusManualInputTrigger = focusManualInputTrigger,
+        onPreviousWeek = shoppingViewModel::previousWeek,
+        onNextWeek = shoppingViewModel::nextWeek,
+        onJumpToToday = shoppingViewModel::jumpToCurrentWeek,
+        onToggleHidePantry = shoppingViewModel::toggleHidePantryItems,
+        onUpdateCategoryOrder = shoppingViewModel::updateCategoryOrder,
+        onToggleItemChecked = shoppingViewModel::toggleItemChecked,
+        onToggleItemAtHome = shoppingViewModel::toggleItemAtHome,
+        onUpsertPantryItem = shoppingViewModel::upsertPantryItem,
+        onAdjustPantryQuantity = shoppingViewModel::adjustPantryItemQuantity,
+        onRemovePantryItem = shoppingViewModel::removePantryItem,
+        onAddSmartManualInput = shoppingViewModel::addSmartManualInput,
+        onAddQuickExtra = shoppingViewModel::addQuickExtra,
+        onAddCustomQuickChip = shoppingViewModel::addCustomQuickAddChip,
+        onRemoveCustomQuickChip = shoppingViewModel::removeCustomQuickAddChip,
+        onRemoveManualItem = shoppingViewModel::removeManualItem,
+        onClearChecked = shoppingViewModel::clearChecked,
+        onShareList = shoppingViewModel::formatShareText
+    )
+}
+
+@Composable
+private fun MatchTabContent(
+    matchViewModel: MatchViewModel,
+    onEditDish: (com.mealplanner.app.domain.model.Dish) -> Unit,
+    onOpenDishDetail: (dishId: String, sharedKey: String) -> Unit
+) {
+    val matchState by matchViewModel.uiState.collectAsStateWithLifecycle()
+    MatchScreen(
+        state = matchState,
+        celebrationEvents = matchViewModel.celebrationEvents,
+        onSwipeDish = matchViewModel::swipeDish,
+        onUndoLastSwipe = matchViewModel::undoLastSwipe,
+        onResetSession = matchViewModel::resetSession,
+        onSwitchToMatches = { matchViewModel.setViewMode(MatchViewMode.MATCHES) },
+        onSwitchToSwipe = { matchViewModel.setViewMode(MatchViewMode.SWIPE) },
+        onSelectTag = matchViewModel::selectTag,
+        onToggleHideScheduled = matchViewModel::toggleHideScheduledDishes,
+        onClearFilters = matchViewModel::clearFilters,
+        onOpenScheduleDialog = matchViewModel::openScheduleDialog,
+        onCloseScheduleDialog = matchViewModel::closeScheduleDialog,
+        onScheduleDishToSlot = matchViewModel::scheduleDishToSlot,
+        onOpenDetail = matchViewModel::openDetail,
+        onCloseDetail = matchViewModel::closeDetail,
+        onOpenCooking = matchViewModel::openCooking,
+        onCloseCooking = matchViewModel::closeCooking,
+        onEditDish = onEditDish,
+        onToggleDishCraving = matchViewModel::toggleDishCraving,
+        onAddDishIngredientsToShoppingList = matchViewModel::addDishIngredientsToShoppingList,
+        onOpenDishDetail = { dish, sharedKey -> onOpenDishDetail(dish.id, sharedKey) },
+        handleCelebrationExternally = true
+    )
+}
+
+@Composable
+private fun DishesTabContent(
+    dishesViewModel: DishesViewModel,
+    chefProfileViewModel: ChefProfileViewModel,
+    appUpdateViewModel: AppUpdateViewModel,
+    headerContentColor: Color,
+    xpPulseTrigger: Int,
+    onOpenSettings: () -> Unit,
+    onOpenChefProfile: () -> Unit,
+    onOpenDishDetail: (dishId: String, sharedKey: String) -> Unit
+) {
+    val dishesState by dishesViewModel.uiState.collectAsStateWithLifecycle()
+    DishesScreen(
+        state = dishesState,
+        headerContent = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 44.dp)
+                        .padding(top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = AppDestination.DISHES.title,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = headerContentColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = "Einstellungen",
+                            tint = headerContentColor
+                        )
+                    }
+                    ChefMiniAvatarHost(
+                        chefProfileViewModel = chefProfileViewModel,
+                        xpPulseTrigger = xpPulseTrigger,
+                        onClick = onOpenChefProfile
+                    )
+                }
+                AppUpdateBannerHost(
+                    appUpdateViewModel = appUpdateViewModel,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                )
+            }
+        },
+        onQueryChange = dishesViewModel::updateQuery,
+        onToggleTag = dishesViewModel::toggleTag,
+        onToggleSortOrder = dishesViewModel::toggleSortOrder,
+        onToggleFridgeMatchMode = dishesViewModel::toggleFridgeMatchMode,
+        onToggleFridgeIngredient = dishesViewModel::toggleFridgeIngredient,
+        onAddCustomFridgeIngredients = dishesViewModel::addCustomFridgeIngredients,
+        onToggleIncludePantryInFridge = dishesViewModel::toggleIncludePantryInFridge,
+        onClearFridgeIngredients = dishesViewModel::clearFridgeIngredients,
+        onRequestAiFridgeSuggestions = dishesViewModel::requestAiFridgeSuggestions,
+        onAdoptSuggestedRecipe = dishesViewModel::openSuggestedRecipeInEditor,
+        onScheduleSuggestedRecipe = dishesViewModel::scheduleSuggestedRecipeDirectly,
+        onOpenUrlImportEditor = dishesViewModel::openUrlImportEditor,
+        onToggleDishCraving = dishesViewModel::toggleDishCraving,
+        onAddDishIngredientsToShoppingList = dishesViewModel::addDishIngredientsToShoppingList,
+        onOpenNewDish = dishesViewModel::openNewDishEditor,
+        onOpenEditDish = dishesViewModel::openDishEditor,
+        onCloseEditor = dishesViewModel::closeDishEditor,
+        onSaveDish = dishesViewModel::saveDish,
+        onDeleteDish = dishesViewModel::deleteDish,
+        onOpenScheduleDialog = dishesViewModel::openScheduleDialog,
+        onCloseScheduleDialog = dishesViewModel::closeScheduleDialog,
+        onScheduleDishToSlot = dishesViewModel::scheduleDishToSlot,
+        onOpenCooking = dishesViewModel::openCooking,
+        onCloseCooking = dishesViewModel::closeCooking,
+        onOpenDishDetail = { dish, sharedKey -> onOpenDishDetail(dish.id, sharedKey) }
+    )
+}
+
+@Composable
+private fun SettingsTabContent(
+    settingsViewModel: SettingsViewModel,
+    appUpdateViewModel: AppUpdateViewModel
+) {
+    val context = LocalContext.current
+    val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
+    val updateState by appUpdateViewModel.uiState.collectAsStateWithLifecycle()
+    SettingsScreen(
+        state = settingsState,
+        updateState = updateState,
+        onSelectThemeMode = settingsViewModel::setThemeMode,
+        onToggleDynamicColor = settingsViewModel::setUseDynamicColor,
+        onToggleAmbientGlow = settingsViewModel::setAmbientGlowEnabled,
+        onToggleShowMacros = settingsViewModel::setShowMacros,
+        onToggleReminders = { enabled ->
+            settingsViewModel.setRemindersEnabled(context, enabled)
+        },
+        onSelectReminderTime = { hour, minute ->
+            settingsViewModel.setDailyReminderTime(context, hour, minute)
+        },
+        onToggleWeeklyPlanningReminder = { enabled ->
+            settingsViewModel.setWeeklyPlanningReminderEnabled(context, enabled)
+        },
+        onSelectWeeklyPlanningReminderTime = { hour, minute ->
+            settingsViewModel.setWeeklyPlanningReminderTime(context, hour, minute)
+        },
+        onImportSampleDishes = settingsViewModel::importSampleDishes,
+        onCheckForUpdates = appUpdateViewModel::checkForUpdatesManually,
+        onStartUpdate = { appUpdateViewModel.startUpdate(context) },
+        onOpenUnknownSourcesSettings = {
+            appUpdateViewModel.openUnknownSourcesSettings(context)
+        },
+        onSignOutClick = { settingsViewModel.signOut(context) }
+    )
+}
+
+private data class MatchHeaderSummary(
+    val viewMode: MatchViewMode = MatchViewMode.SWIPE,
+    val matchCount: Int = 0,
+    val hasActiveFilters: Boolean = false
+)
+
+@Composable
+private fun FloatingAppHeaderHost(
+    currentDestination: AppDestination,
+    headerContentColor: Color,
+    matchViewModel: MatchViewModel,
+    chefProfileViewModel: ChefProfileViewModel,
+    appUpdateViewModel: AppUpdateViewModel,
+    xpPulseTrigger: Int,
+    onHeaderHeightChanged: (Int) -> Unit,
+    onBackClick: () -> Unit,
+    onSettingsClick: () -> Unit,
+    onOpenChefProfile: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isMatch = currentDestination == AppDestination.MATCH
+    val matchHeaderFlow = remember(matchViewModel) {
+        matchViewModel.uiState
+            .map { state ->
+                MatchHeaderSummary(
+                    viewMode = state.viewMode,
+                    matchCount = state.matchedDishes.size,
+                    hasActiveFilters = state.selectedTag != null || state.hideScheduledDishes
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val matchHeader = if (isMatch) {
+        matchHeaderFlow.collectAsStateWithLifecycle(initialValue = MatchHeaderSummary()).value
+    } else {
+        MatchHeaderSummary()
+    }
+
+    Column(
+        modifier = modifier.onSizeChanged { size ->
+            onHeaderHeightChanged(size.height)
+        }
+    ) {
+        ColoredAppHeader(
+            title = currentDestination.title,
+            subtitle = null,
+            headerContentColor = headerContentColor,
+            showBack = currentDestination == AppDestination.SETTINGS,
+            showSettings = currentDestination != AppDestination.SETTINGS,
+            showPlannerSegmented = false,
+            viewMode = PlannerViewMode.WEEK,
+            showShoppingSegmented = false,
+            shoppingViewMode = ShoppingViewMode.LIST,
+            pantryCount = 0,
+            showMatchSegmented = isMatch,
+            matchViewMode = matchHeader.viewMode,
+            matchCount = matchHeader.matchCount,
+            hasActiveMatchFilters = matchHeader.hasActiveFilters,
+            onToggleMatchFilters = matchViewModel::toggleFilters,
+            onBackClick = onBackClick,
+            onSettingsClick = onSettingsClick,
+            chefAvatarContent = {
+                if (currentDestination != AppDestination.SETTINGS) {
+                    ChefMiniAvatarHost(
+                        chefProfileViewModel = chefProfileViewModel,
+                        xpPulseTrigger = xpPulseTrigger,
+                        onClick = onOpenChefProfile
+                    )
+                }
+            },
+            onViewModeChange = {},
+            onShoppingViewModeChange = {},
+            onMatchViewModeChange = matchViewModel::setViewMode
+        )
+
+        if (currentDestination != AppDestination.SETTINGS) {
+            AppUpdateBannerHost(
+                appUpdateViewModel = appUpdateViewModel,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun FloatingBottomNavBarHost(
+    currentDestination: AppDestination,
+    shoppingViewModel: ShoppingViewModel,
+    matchViewModel: MatchViewModel,
+    hazeState: HazeState,
+    onSelectDestination: (AppDestination) -> Unit
+) {
+    val shoppingOpenCountFlow = remember(shoppingViewModel) {
+        shoppingViewModel.uiState
+            .map { it.openCount }
+            .distinctUntilChanged()
+    }
+    val matchCountFlow = remember(matchViewModel) {
+        matchViewModel.uiState
+            .map { it.matchedDishes.size }
+            .distinctUntilChanged()
+    }
+    val shoppingOpenCount by shoppingOpenCountFlow.collectAsStateWithLifecycle(initialValue = 0)
+    val matchCount by matchCountFlow.collectAsStateWithLifecycle(initialValue = 0)
+
+    FloatingBottomNavigationBar(
+        currentDestination = currentDestination,
+        shoppingOpenCount = shoppingOpenCount,
+        matchCount = matchCount,
+        hazeState = hazeState,
+        onSelectDestination = onSelectDestination
+    )
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun DishDetailOverlayHost(
+    container: AppContainer,
+    detail: ActiveDishDetail,
+    isOverlayActive: Boolean,
+    submittedShoppingSessionId: Long,
+    animatedVisibilityScope: androidx.compose.animation.AnimatedVisibilityScope,
+    plannerViewModel: PlannerViewModel,
+    dishesViewModel: DishesViewModel,
+    matchViewModel: MatchViewModel,
+    onMarkShoppingSubmitted: (Long) -> Unit,
+    onNavigateToDishesForEdit: (com.mealplanner.app.domain.model.Dish) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val dishFlow = remember(container, detail.dishId) {
+        container.mealRepository.dishes
+            .map { list -> list.firstOrNull { it.id == detail.dishId } }
+            .distinctUntilChanged()
+    }
+    val detailDish by dishFlow.collectAsStateWithLifecycle(initialValue = null)
+    val pantryKeys by container.mealRepository.pantryIngredientKeys
+        .collectAsStateWithLifecycle(initialValue = emptySet())
+
+    val dish = detailDish ?: return
+    DishDetailOverlay(
+        dish = dish,
+        sharedElementKey = detail.sharedElementKey,
+        animatedVisibilityScope = animatedVisibilityScope,
+        pantryKeys = pantryKeys,
+        onToggleCraving = {
+            when (detail.source) {
+                DishDetailSource.PLANNER -> plannerViewModel.toggleDishCraving(dish.id)
+                DishDetailSource.DISHES -> dishesViewModel.toggleDishCraving(dish.id)
+                DishDetailSource.MATCH -> matchViewModel.toggleDishCraving(dish.id)
+            }
+        },
+        onStartCooking = { factor ->
+            if (!isOverlayActive) return@DishDetailOverlay
+            onDismiss()
+            when (detail.source) {
+                DishDetailSource.PLANNER -> plannerViewModel.openCooking(dish, factor)
+                DishDetailSource.DISHES -> dishesViewModel.openCooking(dish)
+                DishDetailSource.MATCH -> matchViewModel.openCooking(dish)
+            }
+        },
+        onEditClick = {
+            if (!isOverlayActive) return@DishDetailOverlay
+            onDismiss()
+            when (detail.source) {
+                DishDetailSource.PLANNER -> plannerViewModel.openEditDish(dish)
+                DishDetailSource.DISHES -> dishesViewModel.openDishEditor(dish)
+                DishDetailSource.MATCH -> onNavigateToDishesForEdit(dish)
+            }
+        },
+        onScheduleClick = when (detail.source) {
+            DishDetailSource.PLANNER -> null
+            DishDetailSource.DISHES -> {
+                {
+                    if (isOverlayActive) {
+                        onDismiss()
+                        dishesViewModel.openScheduleDialog(dish)
+                    }
+                }
+            }
+            DishDetailSource.MATCH -> {
+                {
+                    if (isOverlayActive) {
+                        onDismiss()
+                        matchViewModel.openScheduleDialog(dish)
+                    }
+                }
+            }
+        },
+        onAddIngredientsToShoppingList = { factor ->
+            if (!isOverlayActive || submittedShoppingSessionId == detail.sessionId) {
+                return@DishDetailOverlay
+            }
+            onMarkShoppingSubmitted(detail.sessionId)
+            onDismiss()
+            when (detail.source) {
+                DishDetailSource.PLANNER -> dishesViewModel.addDishIngredientsToShoppingList(dish, factor)
+                DishDetailSource.DISHES -> dishesViewModel.addDishIngredientsToShoppingList(dish, factor)
+                DishDetailSource.MATCH -> matchViewModel.addDishIngredientsToShoppingList(dish, factor)
+            }
+        },
+        onDismiss = onDismiss
+    )
+}
+
+@Composable
+private fun ChefOverlaysHost(
+    container: AppContainer,
+    chefProfileViewModel: ChefProfileViewModel,
+    showChefProfileSheet: Boolean,
+    onDismissChefProfileSheet: () -> Unit,
+    activeMatchCelebration: MatchCelebrationEvent?,
+    lastShownMatchCelebration: MatchCelebrationEvent?,
+    matchConfettiTrigger: Int,
+    onScheduleMatchedDish: (com.mealplanner.app.domain.model.Dish) -> Unit,
+    onContinueSwiping: () -> Unit,
+    activeLevelUpEvent: ChefRewardEvent.LevelUp?,
+    onDismissLevelUp: () -> Unit
+) {
+    val needsProfileState = showChefProfileSheet ||
+        activeMatchCelebration != null ||
+        lastShownMatchCelebration != null ||
+        activeLevelUpEvent != null
+    if (!needsProfileState) return
+
+    val chefProfileState by chefProfileViewModel.uiState.collectAsStateWithLifecycle()
+    val myChefProfile = chefProfileState.myProfile
+    val partnerChefProfile = chefProfileState.partnerProfile
+    val myChefProgression = chefProfileState.progression
+    val partnerChefStage = remember(partnerChefProfile, myChefProfile) {
+        partnerChefProfile?.let {
+            container.chefProgressionUseCase.evaluate(it, myChefProfile).stage
+        } ?: ChefStage.STAGE_1
+    }
+
+    if (showChefProfileSheet) {
+        ChefProfileBottomSheet(
+            myProfile = myChefProfile,
+            partnerProfile = partnerChefProfile,
+            progression = myChefProgression,
+            progressionUseCase = container.chefProgressionUseCase,
+            duoWeekStreak = chefProfileState.duoWeekStreak,
+            sharedMatchesCount = chefProfileState.sharedMatchesCount,
+            sharedCookedCount = chefProfileState.sharedCookedCount,
+            onDismiss = onDismissChefProfileSheet
+        )
     }
 
     // Fullscreen "It's a Match!" overlay covering the entire screen including header & navbar
@@ -1106,14 +1369,8 @@ fun MealPlannerApp(
                 myStage = myChefProgression.stage,
                 partnerProfile = partnerChefProfile,
                 partnerStage = partnerChefStage,
-                onScheduleForThisWeek = {
-                    val dish = celebration.dish
-                    activeMatchCelebration = null
-                    matchViewModel.openScheduleDialog(dish)
-                },
-                onContinueSwiping = {
-                    activeMatchCelebration = null
-                }
+                onScheduleForThisWeek = { onScheduleMatchedDish(celebration.dish) },
+                onContinueSwiping = onContinueSwiping
             )
         }
     }
@@ -1123,11 +1380,8 @@ fun MealPlannerApp(
             event = levelUpEvent,
             displayName = myChefProfile.displayName,
             email = myChefProfile.email,
-            onDismiss = { activeLevelUpEvent = null }
+            onDismiss = onDismissLevelUp
         )
-    }
-    }
-        }
     }
 }
 
