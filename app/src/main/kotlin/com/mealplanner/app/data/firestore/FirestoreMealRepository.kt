@@ -54,7 +54,11 @@ import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -82,6 +86,33 @@ class FirestoreMealRepository(
     private val memberProfilesCollection = householdRef
         .collection(FirestorePaths.MEMBER_PROFILES_COLLECTION)
 
+    private enum class SyncSource {
+        DISHES,
+        MEAL_PLANS,
+        SHOPPING_STATE,
+        SWIPE_SESSION,
+        WRITES
+    }
+
+    private val listenerExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "firestore-mapper").apply { isDaemon = true }
+    }
+    private val dishesListenerActive = AtomicBoolean(false)
+    private val mealPlansListenerActive = AtomicBoolean(false)
+    private val shoppingListenerActive = AtomicBoolean(false)
+
+    private val listenerStatuses = ConcurrentHashMap<SyncSource, SyncStatus>()
+    private val legacyManualItemsRef = AtomicReference<List<ManualShoppingItem>?>(null)
+    private val legacyPantryItemsRef = AtomicReference<List<PantryItem>?>(null)
+    private val legacyMigrationTriggered = AtomicBoolean(false)
+
+    internal fun hasActiveRealtimeSync(): Boolean =
+        authRepository.getCurrentUserSnapshot() != null &&
+            _syncStatus.value.accessStatus == SyncAccessStatus.ACTIVE &&
+            dishesListenerActive.get() &&
+            mealPlansListenerActive.get() &&
+            shoppingListenerActive.get()
+
     private val _syncStatus = MutableStateFlow(SyncStatus())
     override val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
 
@@ -98,6 +129,14 @@ class FirestoreMealRepository(
     private val dishesState: StateFlow<List<Dish>> = authAndRetryTrigger
         .flatMapLatest { (user, _) ->
             if (user == null) {
+                dishesListenerActive.set(false)
+                mealPlansListenerActive.set(false)
+                shoppingListenerActive.set(false)
+                listenerStatuses.clear()
+                legacyManualItemsRef.set(null)
+                legacyPantryItemsRef.set(null)
+                legacyMigrationTriggered.set(false)
+                _partnerUpdatedDates.value = emptyMap()
                 _syncStatus.value = SyncStatus(SyncAccessStatus.ACTIVE)
                 flowOf(emptyList())
             } else {
@@ -211,14 +250,17 @@ class FirestoreMealRepository(
                 MirrorPayload(user != null, dishes, plans, shopping)
             }.collect { payload ->
                 if (payload.isSignedIn && _syncStatus.value.accessStatus == SyncAccessStatus.ACTIVE) {
-                    val currentWeek = LocalDate.now().startOfWeekMonday()
+                    val today = LocalDate.now()
+                    val currentWeek = today.startOfWeekMonday()
                     val diff = localCache.mirrorFromFirestore(
                         dishes = payload.dishes,
                         dayPlans = payload.plans,
                         checkedKeys = payload.shopping.checkedKeysForWeek(currentWeek, currentWeek),
                         checkedKeysByWeek = payload.shopping.checkedKeysByWeek,
                         pantryKeys = payload.shopping.pantryKeys,
-                        manualItems = payload.shopping.manualItems
+                        manualItems = payload.shopping.manualItems,
+                        pantryItems = payload.shopping.resolvedPantryItems(),
+                        today = today
                     )
                     if (diff.hasChanges) {
                         onWidgetCacheUpdated(diff)
@@ -243,47 +285,88 @@ class FirestoreMealRepository(
     )
 
     private fun observeDishes(): Flow<List<Dish>> = callbackFlow {
-        val registration = dishesCollection.addSnapshotListener { snapshot, error ->
+        val dishCache = LinkedHashMap<String, Dish>()
+        var initialized = false
+        val registration = dishesCollection.addSnapshotListener(listenerExecutor) { snapshot, error ->
             if (error != null) {
-                handleFirestoreError(error)
+                dishesListenerActive.set(false)
+                handleSourceError(SyncSource.DISHES, error)
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                markSyncActive()
-                val parsed = snapshot.documents.mapNotNull { doc ->
-                    doc.data?.let { FirestoreMappers.dishFromFirestoreMap(doc.id, it) }
+                dishesListenerActive.set(true)
+                markSourceActive(SyncSource.DISHES)
+                if (initialized && snapshot.documentChanges.isEmpty()) {
+                    return@addSnapshotListener
                 }
-                trySend(parsed)
+                val changes = snapshot.documentChanges.map { change ->
+                    val changeType = change.type.toIncrementalType()
+                    val parsed = if (changeType != IncrementalChangeType.REMOVED) {
+                        FirestoreMappers.dishFromFirestoreMap(change.document.id, change.document.data)
+                    } else {
+                        null
+                    }
+                    IncrementalDocChange(
+                        id = change.document.id,
+                        type = changeType,
+                        parsedValue = parsed
+                    )
+                }
+                val shouldEmit = applyIncrementalChanges(dishCache, initialized, changes)
+                initialized = true
+                if (shouldEmit) {
+                    trySend(dishCache.values.toList())
+                }
             }
         }
-        awaitClose { registration.remove() }
+        awaitClose {
+            registration.remove()
+            dishesListenerActive.set(false)
+            listenerExecutor.execute { dishCache.clear() }
+        }
     }
 
     private fun observeDayPlans(): Flow<Map<LocalDate, DayPlan>> = callbackFlow {
-        var isInitialSnapshot = true
-        val registration = mealPlansCollection.addSnapshotListener { snapshot, error ->
+        val planCache = LinkedHashMap<String, DayPlan>()
+        var initialized = false
+        val registration = mealPlansCollection.addSnapshotListener(listenerExecutor) { snapshot, error ->
             if (error != null) {
-                handleFirestoreError(error)
+                mealPlansListenerActive.set(false)
+                handleSourceError(SyncSource.MEAL_PLANS, error)
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                markSyncActive()
-                val parsed = snapshot.documents
-                    .mapNotNull { doc ->
-                        doc.data?.let { FirestoreMappers.dayPlanFromFirestoreMap(doc.id, it) }
+                mealPlansListenerActive.set(true)
+                markSourceActive(SyncSource.MEAL_PLANS)
+                if (initialized && snapshot.documentChanges.isEmpty()) {
+                    return@addSnapshotListener
+                }
+                val changes = snapshot.documentChanges.map { change ->
+                    val changeType = change.type.toIncrementalType()
+                    val parsed = if (changeType != IncrementalChangeType.REMOVED) {
+                        FirestoreMappers.dayPlanFromFirestoreMap(change.document.id, change.document.data)
+                    } else {
+                        null
                     }
-                    .associateBy { it.date }
-                if (isInitialSnapshot) {
-                    isInitialSnapshot = false
-                } else {
+                    IncrementalDocChange(
+                        id = change.document.id,
+                        type = changeType,
+                        parsedValue = parsed
+                    )
+                }
+                val wasInitialized = initialized
+                val shouldEmit = applyIncrementalChanges(planCache, wasInitialized, changes)
+                initialized = true
+                if (!shouldEmit) return@addSnapshotListener
+
+                if (wasInitialized) {
                     val myUid = authRepository.getCurrentUserSnapshot()?.uid
                     val myTag = currentUserTag()
                     val now = System.currentTimeMillis()
-                    val changedByPartner = snapshot.documentChanges
-                        .filter { it.type != DocumentChange.Type.REMOVED }
-                        .mapNotNull { change ->
-                            FirestoreMappers.dayPlanFromFirestoreMap(change.document.id, change.document.data)
-                        }
+                    val changedByPartner = changes
+                        .asSequence()
+                        .filter { it.type != IncrementalChangeType.REMOVED }
+                        .mapNotNull { it.parsedValue }
                         .filter { changedPlan ->
                             if (changedPlan.updatedBy == myTag) return@filter false
                             val partnerSlotUpdated = myUid != null && changedPlan.slots.values.any { slot ->
@@ -293,40 +376,74 @@ class FirestoreMealRepository(
                             partnerSlotUpdated || partnerDocUpdated
                         }
                         .map { it.date }
+                        .toList()
                     if (changedByPartner.isNotEmpty()) {
                         _partnerUpdatedDates.value = _partnerUpdatedDates.value.toMutableMap().apply {
                             changedByPartner.forEach { put(it, now) }
                         }
                     }
                 }
-                trySend(parsed)
+                trySend(planCache.values.associateBy { it.date })
             }
         }
-        awaitClose { registration.remove() }
+        awaitClose {
+            registration.remove()
+            mealPlansListenerActive.set(false)
+            listenerExecutor.execute { planCache.clear() }
+        }
     }
 
     private fun observeShoppingState(): Flow<ShoppingStateData> = callbackFlow {
-        val registration = shoppingStateDoc.addSnapshotListener { snapshot, error ->
+        val registration = shoppingStateDoc.addSnapshotListener(listenerExecutor) { snapshot, error ->
             if (error != null) {
-                handleFirestoreError(error)
+                shoppingListenerActive.set(false)
+                handleSourceError(SyncSource.SHOPPING_STATE, error)
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                markSyncActive()
-                trySend(FirestoreMappers.shoppingStateFromFirestoreMap(snapshot.data))
+                shoppingListenerActive.set(true)
+                markSourceActive(SyncSource.SHOPPING_STATE)
+                val rawData = snapshot.data
+                val legacyManualPresent = FirestoreMappers.hasLegacyManualItems(rawData)
+                val legacyPantryPresent = FirestoreMappers.hasLegacyPantryItems(rawData)
+                legacyManualItemsRef.set(
+                    if (legacyManualPresent) {
+                        val existingMapKeys = FirestoreMappers.parseManualItemsMapKeys(rawData)
+                        FirestoreMappers.parseLegacyManualItemsOnly(rawData)
+                            .filter { it.id !in existingMapKeys }
+                    } else {
+                        null
+                    }
+                )
+                legacyPantryItemsRef.set(
+                    if (legacyPantryPresent) {
+                        val existingMapKeys = FirestoreMappers.parsePantryItemsMapKeys(rawData)
+                        FirestoreMappers.parseLegacyPantryItemsOnly(rawData)
+                            .filter { it.key !in existingMapKeys }
+                    } else {
+                        null
+                    }
+                )
+                if ((legacyManualPresent || legacyPantryPresent) && !legacyMigrationTriggered.getAndSet(true)) {
+                    migrateLegacyShoppingArraysIfNeeded(rawData)
+                }
+                trySend(FirestoreMappers.shoppingStateFromFirestoreMap(rawData))
             }
         }
-        awaitClose { registration.remove() }
+        awaitClose {
+            registration.remove()
+            shoppingListenerActive.set(false)
+        }
     }
 
     private fun observeSwipeSession(): Flow<SwipeSession> = callbackFlow {
-        val registration = swipeSessionDoc.addSnapshotListener { snapshot, error ->
+        val registration = swipeSessionDoc.addSnapshotListener(listenerExecutor) { snapshot, error ->
             if (error != null) {
-                handleFirestoreError(error)
+                handleSourceError(SyncSource.SWIPE_SESSION, error)
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                markSyncActive()
+                markSourceActive(SyncSource.SWIPE_SESSION)
                 trySend(FirestoreMappers.swipeSessionFromFirestoreMap(snapshot.data))
             }
         }
@@ -335,7 +452,7 @@ class FirestoreMealRepository(
 
     private fun observeMemberProfiles(currentUser: AuthUser): Flow<List<ChefProfile>> = callbackFlow {
         var initializedProfile = false
-        val registration = memberProfilesCollection.addSnapshotListener { snapshot, error ->
+        val registration = memberProfilesCollection.addSnapshotListener(listenerExecutor) { snapshot, error ->
             if (error != null) {
                 // Non-fatal: do not disrupt core meal sync if profile rules/network fail
                 return@addSnapshotListener
@@ -385,6 +502,8 @@ class FirestoreMealRepository(
     }
 
     override fun retrySync() {
+        listenerStatuses.clear()
+        legacyMigrationTriggered.set(false)
         _syncStatus.value = SyncStatus(SyncAccessStatus.ACTIVE)
         _retryTrigger.value += 1
     }
@@ -405,7 +524,6 @@ class FirestoreMealRepository(
         val dateIso = date.toString()
         val sanitizedMultiplier = portionMultiplier.takeIf { it > 0.0 } ?: 1.0
 
-        val existingPlan = dayPlansState.value[date] ?: DayPlan(date = date)
         val primaryMealSlot = MealSlot(
             dishId = dishId,
             isLeftover = isLeftover,
@@ -414,19 +532,18 @@ class FirestoreMealRepository(
             updatedAt = now,
             portionMultiplier = if (isLeftover) 1.0 else sanitizedMultiplier
         )
-        val updatedSlots = existingPlan.slots.toMutableMap().apply {
-            put(slot, primaryMealSlot)
-        }
-        val updatedPlan = existingPlan.copy(
-            slots = updatedSlots,
-            updatedAt = now,
-            updatedBy = userTag
-        )
 
         val batch = firestore.batch()
         batch.set(
             mealPlansCollection.document(dateIso),
-            FirestoreMappers.dayPlanToFirestoreMap(updatedPlan)
+            FirestoreMappers.dayPlanSlotPatchMap(
+                date = date,
+                slotType = slot,
+                mealSlot = primaryMealSlot,
+                updatedAt = now,
+                updatedBy = userTag
+            ),
+            SetOptions.merge()
         )
 
         if (cookForTwoDays && !isLeftover) {
@@ -441,17 +558,16 @@ class FirestoreMealRepository(
                 updatedAt = now,
                 portionMultiplier = 1.0
             )
-            val updatedNextSlots = existingNextPlan.slots.toMutableMap().apply {
-                put(targetNextSlot, leftoverMealSlot)
-            }
-            val updatedNextPlan = existingNextPlan.copy(
-                slots = updatedNextSlots,
-                updatedAt = now,
-                updatedBy = userTag
-            )
             batch.set(
                 mealPlansCollection.document(nextDate.toString()),
-                FirestoreMappers.dayPlanToFirestoreMap(updatedNextPlan)
+                FirestoreMappers.dayPlanSlotPatchMap(
+                    date = nextDate,
+                    slotType = targetNextSlot,
+                    mealSlot = leftoverMealSlot,
+                    updatedAt = now,
+                    updatedBy = userTag
+                ),
+                SetOptions.merge()
             )
         }
 
@@ -459,19 +575,19 @@ class FirestoreMealRepository(
             val existingDish = dishesState.value.firstOrNull { it.id == dishId }
             val existingDate = existingDish?.lastEatenDate
             if (existingDish != null && (existingDate == null || date.isAfter(existingDate))) {
-                val updatedDish = existingDish.copy(
-                    lastEatenDate = date,
-                    updatedAt = now,
-                    updatedBy = userTag
-                )
                 batch.set(
                     dishesCollection.document(dishId),
-                    FirestoreMappers.dishToFirestoreMap(updatedDish)
+                    mapOf(
+                        "lastEatenDate" to date.toString(),
+                        "updatedAt" to now,
+                        "updatedBy" to userTag
+                    ),
+                    SetOptions.merge()
                 )
             }
         }
 
-        batch.commit().addOnFailureListener(::handleFirestoreError)
+        batch.commit().addOnFailureListener(::handleWriteError)
         if (isLeftover) {
             awardChefProgress(ChefXpRewards.LEFTOVER_PLANNED, ChefStatFields.LEFTOVERS_SAVED)
         } else {
@@ -496,14 +612,18 @@ class FirestoreMealRepository(
             updatedByInitials = currentUser?.initials() ?: currentSlot.updatedByInitials,
             updatedAt = now
         )
-        val updatedPlan = existingPlan.copy(
-            slots = existingPlan.slots + (slot to updatedSlot),
-            updatedAt = now,
-            updatedBy = userTag
-        )
         mealPlansCollection.document(date.toString())
-            .set(FirestoreMappers.dayPlanToFirestoreMap(updatedPlan))
-            .addOnFailureListener(::handleFirestoreError)
+            .set(
+                FirestoreMappers.dayPlanSlotPatchMap(
+                    date = date,
+                    slotType = slot,
+                    mealSlot = updatedSlot,
+                    updatedAt = now,
+                    updatedBy = userTag
+                ),
+                SetOptions.merge()
+            )
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun assignBatchSlots(assignments: Map<SlotRef, Pair<String, Boolean>>) {
@@ -515,7 +635,7 @@ class FirestoreMealRepository(
         val userInitials = currentUser?.initials()
 
         val workingPlans = dayPlansState.value.toMutableMap()
-        val touchedDates = linkedSetOf<LocalDate>()
+        val slotPatchesByDate = linkedMapOf<LocalDate, MutableMap<MealSlotType, MealSlot>>()
         val dishLastEatenUpdates = linkedMapOf<String, LocalDate>()
 
         for ((slotRef, value) in assignments) {
@@ -534,7 +654,7 @@ class FirestoreMealRepository(
                 updatedAt = now,
                 updatedBy = userTag
             )
-            touchedDates.add(slotRef.date)
+            slotPatchesByDate.getOrPut(slotRef.date) { linkedMapOf() }[slotRef.slotType] = primarySlot
 
             if (!slotRef.date.isAfter(today)) {
                 val prevBest = dishLastEatenUpdates[dishId]
@@ -560,18 +680,25 @@ class FirestoreMealRepository(
                     updatedAt = now,
                     updatedBy = userTag
                 )
-                touchedDates.add(nextDate)
+                slotPatchesByDate.getOrPut(nextDate) { linkedMapOf() }[targetSlot] = leftoverSlot
             }
         }
 
         val batch = firestore.batch()
-        touchedDates.forEach { date ->
-            workingPlans[date]?.let { plan ->
-                batch.set(
-                    mealPlansCollection.document(date.toString()),
-                    FirestoreMappers.dayPlanToFirestoreMap(plan)
-                )
-            }
+        slotPatchesByDate.forEach { (date, patchedSlots) ->
+            batch.set(
+                mealPlansCollection.document(date.toString()),
+                mapOf(
+                    "date" to date.toString(),
+                    "slots" to patchedSlots.entries.associate { (type, slot) -> type.name to slot.dishId },
+                    "slotMeta" to patchedSlots.entries.associate { (type, slot) ->
+                        type.name to FirestoreMappers.mealSlotToFirestoreMap(slot)
+                    },
+                    "updatedAt" to now,
+                    "updatedBy" to userTag
+                ),
+                SetOptions.merge()
+            )
         }
         dishLastEatenUpdates.forEach { (dishId, date) ->
             val existingDish = dishesState.value.firstOrNull { it.id == dishId } ?: return@forEach
@@ -579,13 +706,16 @@ class FirestoreMealRepository(
             if (existingDate == null || date.isAfter(existingDate)) {
                 batch.set(
                     dishesCollection.document(dishId),
-                    FirestoreMappers.dishToFirestoreMap(
-                        existingDish.copy(lastEatenDate = date, updatedAt = now, updatedBy = userTag)
-                    )
+                    mapOf(
+                        "lastEatenDate" to date.toString(),
+                        "updatedAt" to now,
+                        "updatedBy" to userTag
+                    ),
+                    SetOptions.merge()
                 )
             }
         }
-        batch.commit().addOnFailureListener(::handleFirestoreError)
+        batch.commit().addOnFailureListener(::handleWriteError)
         awardChefProgress(ChefXpRewards.MEAL_PLANNED, ChefStatFields.MEALS_PLANNED)
     }
 
@@ -607,37 +737,39 @@ class FirestoreMealRepository(
 
             val targetDate = sourceDate.plusDays(dayDelta)
             val existingTarget = dayPlansState.value[targetDate] ?: DayPlan(date = targetDate)
-            val mergedSlots = existingTarget.slots.toMutableMap()
-            var dayChanged = false
+            val copiedSlots = linkedMapOf<MealSlotType, MealSlot>()
 
             for (slotType in targetDate.slotsForDay()) {
                 val sourceSlot = sourcePlan.slots[slotType] ?: continue
-                if (mergedSlots[slotType] == null) {
-                    mergedSlots[slotType] = sourceSlot.copy(
+                if (existingTarget.slots[slotType] == null) {
+                    copiedSlots[slotType] = sourceSlot.copy(
                         updatedByUserId = currentUser?.uid,
                         updatedByInitials = userInitials,
                         updatedAt = now
                     )
-                    dayChanged = true
                     copiedCount++
                 }
             }
 
-            if (dayChanged) {
-                val updatedTarget = existingTarget.copy(
-                    slots = mergedSlots,
-                    updatedAt = now,
-                    updatedBy = userTag
-                )
+            if (copiedSlots.isNotEmpty()) {
                 batch.set(
                     mealPlansCollection.document(targetDate.toString()),
-                    FirestoreMappers.dayPlanToFirestoreMap(updatedTarget)
+                    mapOf(
+                        "date" to targetDate.toString(),
+                        "slots" to copiedSlots.entries.associate { (type, slot) -> type.name to slot.dishId },
+                        "slotMeta" to copiedSlots.entries.associate { (type, slot) ->
+                            type.name to FirestoreMappers.mealSlotToFirestoreMap(slot)
+                        },
+                        "updatedAt" to now,
+                        "updatedBy" to userTag
+                    ),
+                    SetOptions.merge()
                 )
             }
         }
 
         if (copiedCount > 0) {
-            batch.commit().addOnFailureListener(::handleFirestoreError)
+            batch.commit().addOnFailureListener(::handleWriteError)
         }
         return copiedCount
     }
@@ -648,20 +780,18 @@ class FirestoreMealRepository(
 
         val now = System.currentTimeMillis()
         val userTag = currentUserTag()
-        val updatedSlots = existingPlan.slots.toMutableMap().apply { remove(slot) }
-        val docRef = mealPlansCollection.document(date.toString())
-
-        if (updatedSlots.isEmpty()) {
-            docRef.delete().addOnFailureListener(::handleFirestoreError)
-        } else {
-            val updatedPlan = existingPlan.copy(
-                slots = updatedSlots,
-                updatedAt = now,
-                updatedBy = userTag
+        mealPlansCollection.document(date.toString())
+            .set(
+                mapOf(
+                    "date" to date.toString(),
+                    "slots" to mapOf(slot.name to FieldValue.delete()),
+                    "slotMeta" to mapOf(slot.name to FieldValue.delete()),
+                    "updatedAt" to now,
+                    "updatedBy" to userTag
+                ),
+                SetOptions.merge()
             )
-            docRef.set(FirestoreMappers.dayPlanToFirestoreMap(updatedPlan))
-                .addOnFailureListener(::handleFirestoreError)
-        }
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun swapDays(firstDate: LocalDate, secondDate: LocalDate) {
@@ -685,10 +815,10 @@ class FirestoreMealRepository(
     override suspend fun restoreDayPlan(plan: DayPlan) {
         val docRef = mealPlansCollection.document(plan.date.toString())
         if (plan.slots.isEmpty()) {
-            docRef.delete().addOnFailureListener(::handleFirestoreError)
+            docRef.delete().addOnFailureListener(::handleWriteError)
         } else {
             docRef.set(FirestoreMappers.dayPlanToFirestoreMap(plan))
-                .addOnFailureListener(::handleFirestoreError)
+                .addOnFailureListener(::handleWriteError)
         }
     }
 
@@ -713,7 +843,7 @@ class FirestoreMealRepository(
             batch.set(secondDoc, FirestoreMappers.dayPlanToFirestoreMap(secondPlan))
         }
 
-        batch.commit().addOnFailureListener(::handleFirestoreError)
+        batch.commit().addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun upsertDish(dish: Dish): Dish {
@@ -734,6 +864,7 @@ class FirestoreMealRepository(
                     .ifBlank { ingredient.normalizedKey }
             }
             .filter { it.isNotBlank() }
+            .distinct()
 
         val batch = firestore.batch()
         batch.set(
@@ -742,18 +873,18 @@ class FirestoreMealRepository(
         )
 
         if (newBasicKeys.isNotEmpty()) {
-            val currentShopping = shoppingState.value
-            val updatedShopping = currentShopping.copy(
-                pantryKeys = currentShopping.pantryKeys + newBasicKeys
-            )
             batch.set(
                 shoppingStateDoc,
-                FirestoreMappers.shoppingStateToFirestoreMap(updatedShopping, now, userTag),
+                mapOf(
+                    "pantryKeys" to FieldValue.arrayUnion(*newBasicKeys.toTypedArray()),
+                    "updatedAt" to now,
+                    "updatedBy" to userTag
+                ),
                 SetOptions.merge()
             )
         }
 
-        batch.commit().addOnFailureListener(::handleFirestoreError)
+        batch.commit().addOnFailureListener(::handleWriteError)
         if (isNewDish) {
             awardChefProgress(ChefXpRewards.RECIPE_CREATED, ChefStatFields.RECIPES_CREATED)
         }
@@ -778,7 +909,7 @@ class FirestoreMealRepository(
                     "updatedBy" to userTag
                 )
             )
-            .addOnFailureListener(::handleFirestoreError)
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun deleteDish(dishId: String) {
@@ -789,45 +920,68 @@ class FirestoreMealRepository(
         batch.delete(dishesCollection.document(dishId))
 
         dayPlansState.value.values.forEach { plan ->
-            val filteredSlots = plan.slots.filterValues { it.dishId != dishId }
-            if (filteredSlots.size != plan.slots.size) {
+            val removedSlots = plan.slots.filterValues { it.dishId == dishId }.keys
+            if (removedSlots.isNotEmpty()) {
                 val docRef = mealPlansCollection.document(plan.date.toString())
-                if (filteredSlots.isEmpty()) {
-                    batch.delete(docRef)
-                } else {
-                    val updated = plan.copy(
-                        slots = filteredSlots,
-                        updatedAt = now,
-                        updatedBy = userTag
-                    )
-                    batch.set(docRef, FirestoreMappers.dayPlanToFirestoreMap(updated))
-                }
+                batch.set(
+                    docRef,
+                    mapOf(
+                        "date" to plan.date.toString(),
+                        "slots" to removedSlots.associate { it.name to FieldValue.delete() },
+                        "slotMeta" to removedSlots.associate { it.name to FieldValue.delete() },
+                        "updatedAt" to now,
+                        "updatedBy" to userTag
+                    ),
+                    SetOptions.merge()
+                )
             }
         }
 
-        batch.commit().addOnFailureListener(::handleFirestoreError)
+        batch.commit().addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun toggleShoppingItemChecked(key: String, weekStart: LocalDate) {
         val weekIso = weekStart.toString()
         val currentWeek = LocalDate.now().startOfWeekMonday()
-        val wasChecked = shoppingState.value.checkedKeysForWeek(weekStart, currentWeek).contains(key)
-        updateShoppingState { current ->
-            val currentWeekSet = current.checkedKeysForWeek(weekStart, currentWeek)
-            val updatedWeekSet = currentWeekSet.toMutableSet().apply {
-                if (contains(key)) remove(key) else add(key)
+        val current = shoppingState.value
+        val wasChecked = current.checkedKeysForWeek(weekStart, currentWeek).contains(key)
+        val now = System.currentTimeMillis()
+        val userTag = currentUserTag()
+
+        val weekPatch = mutableMapOf<String, Any>()
+        val isLegacySingleList = current.checkedKeysByWeek.isEmpty() && current.checkedKeys.isNotEmpty()
+        if (isLegacySingleList && weekStart == currentWeek) {
+            val updatedSet = current.checkedKeys.toMutableSet().apply {
+                if (wasChecked) remove(key) else add(key)
             }
-            val updatedMap = current.checkedKeysByWeek.toMutableMap().apply {
-                if (current.checkedKeysByWeek.isEmpty() && current.checkedKeys.isNotEmpty() && weekStart != currentWeek) {
-                    put(currentWeek.toString(), current.checkedKeys)
-                }
-                put(weekIso, updatedWeekSet)
+            weekPatch[weekIso] = updatedSet.sorted()
+        } else {
+            if (isLegacySingleList && weekStart != currentWeek) {
+                weekPatch[currentWeek.toString()] = current.checkedKeys.sorted()
             }
-            current.copy(
-                checkedKeys = if (weekStart == currentWeek) updatedWeekSet else current.checkedKeys,
-                checkedKeysByWeek = updatedMap
-            )
+            weekPatch[weekIso] = if (wasChecked) {
+                FieldValue.arrayRemove(key)
+            } else {
+                FieldValue.arrayUnion(key)
+            }
         }
+
+        val payload = mutableMapOf<String, Any>(
+            "checkedKeysByWeek" to weekPatch,
+            "updatedAt" to now,
+            "updatedBy" to userTag
+        )
+        if (weekStart == currentWeek) {
+            payload["checkedKeys"] = if (wasChecked) {
+                FieldValue.arrayRemove(key)
+            } else {
+                FieldValue.arrayUnion(key)
+            }
+        }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
+
         if (!wasChecked) {
             awardChefProgress(ChefXpRewards.SHOPPING_ITEM_CHECKED, ChefStatFields.SHOPPING_ITEMS_CHECKED)
         }
@@ -847,61 +1001,66 @@ class FirestoreMealRepository(
             .filter { it.isNotBlank() }
             .toSet()
 
-        updateShoppingState { current ->
-            val matchingKeys = current.pantryKeys.filter { existing ->
-                existing == normalizedKey ||
-                    existing == canonicalTarget ||
-                    existing in relatedDishRawKeys ||
-                    IngredientNameNormalizer.canonicalKey(existing) == canonicalTarget
-            }.toSet()
-            val hasStructuredMatch = current.pantryItems.any { item ->
-                val itemCanonical = IngredientNameNormalizer.canonicalKey(item.key)
-                    .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
-                item.key == normalizedKey ||
-                    itemCanonical == canonicalTarget ||
-                    item.key in relatedDishRawKeys
+        val current = shoppingState.value
+        val matchingKeys = current.pantryKeys.filter { existing ->
+            existing == normalizedKey ||
+                existing == canonicalTarget ||
+                existing in relatedDishRawKeys ||
+                IngredientNameNormalizer.canonicalKey(existing) == canonicalTarget
+        }.toSet()
+        val matchingStructuredKeys = current.pantryItems.filter { item ->
+            val itemCanonical = IngredientNameNormalizer.canonicalKey(item.key)
+                .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
+            item.key == normalizedKey ||
+                itemCanonical == canonicalTarget ||
+                item.key in relatedDishRawKeys
+        }.map { it.key }.toSet()
+        val shouldRemove = matchingKeys.isNotEmpty() || matchingStructuredKeys.isNotEmpty()
+
+        val now = System.currentTimeMillis()
+        val userTag = currentUserTag()
+        val pantryMapPatch = mutableMapOf<String, Any>()
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to now,
+            "updatedBy" to userTag
+        )
+
+        if (shouldRemove) {
+            val keysToRemoveFromSet = (matchingKeys + canonicalTarget + normalizedKey).filter { it.isNotBlank() }.distinct()
+            val keysToDeleteFromMap = (matchingStructuredKeys + canonicalTarget).filter { it.isNotBlank() }.toSet()
+            keysToDeleteFromMap.forEach { k -> pantryMapPatch[k] = FieldValue.delete() }
+            attachLegacyPantryMigrationIfNeeded(pantryMapPatch, keysToDeleteFromMap, payload)
+            payload["pantryItemsMap"] = pantryMapPatch
+            if (keysToRemoveFromSet.isNotEmpty()) {
+                payload["pantryKeys"] = FieldValue.arrayRemove(*keysToRemoveFromSet.toTypedArray())
             }
-            val shouldRemove = matchingKeys.isNotEmpty() || hasStructuredMatch
-            val updatedKeys = current.pantryKeys.toMutableSet().apply {
-                if (shouldRemove) {
-                    removeAll(matchingKeys)
-                } else {
-                    add(canonicalTarget)
+        } else {
+            val displayName = dishesState.value
+                .asSequence()
+                .flatMap { it.ingredients.asSequence() }
+                .firstOrNull {
+                    it.normalizedKey == normalizedKey ||
+                        IngredientNameNormalizer.canonicalKey(it.name) == canonicalTarget
                 }
-            }
-            val updatedItems = if (shouldRemove) {
-                current.pantryItems.filterNot { item ->
-                    val itemCanonical = IngredientNameNormalizer.canonicalKey(item.key)
-                        .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
-                    item.key == normalizedKey ||
-                        itemCanonical == canonicalTarget ||
-                        item.key in relatedDishRawKeys
+                ?.name?.trim()
+                ?: normalizedKey.trim().replaceFirstChar { ch ->
+                    if (ch.isLowerCase()) ch.titlecase(Locale.GERMAN) else ch.toString()
                 }
-            } else {
-                val displayName = dishesState.value
-                    .asSequence()
-                    .flatMap { it.ingredients.asSequence() }
-                    .firstOrNull {
-                        it.normalizedKey == normalizedKey ||
-                            IngredientNameNormalizer.canonicalKey(it.name) == canonicalTarget
-                    }
-                    ?.name?.trim()
-                    ?: normalizedKey.trim().replaceFirstChar { ch ->
-                        if (ch.isLowerCase()) ch.titlecase(Locale.GERMAN) else ch.toString()
-                    }
-                current.pantryItems + PantryItem(
-                    key = canonicalTarget,
-                    name = displayName,
-                    quantity = 1.0,
-                    unit = "",
-                    isStaple = true
-                )
-            }
-            current.copy(
-                pantryKeys = updatedKeys,
-                pantryItems = updatedItems
+            val newItem = PantryItem(
+                key = canonicalTarget,
+                name = displayName,
+                quantity = 1.0,
+                unit = "",
+                isStaple = true
             )
+            pantryMapPatch[canonicalTarget] = FirestoreMappers.pantryItemToFirestoreMap(newItem)
+            attachLegacyPantryMigrationIfNeeded(pantryMapPatch, emptySet(), payload)
+            payload["pantryItemsMap"] = pantryMapPatch
+            payload["pantryKeys"] = FieldValue.arrayUnion(canonicalTarget)
         }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun upsertPantryItem(
@@ -917,29 +1076,49 @@ class FirestoreMealRepository(
         val sanitizedQty = quantity.coerceAtLeast(0.0)
         val cleanUnit = unit.trim()
 
-        updateShoppingState { current ->
-            val filteredItems = current.pantryItems.filterNot { item ->
+        val current = shoppingState.value
+        val newItem = PantryItem(
+            key = canonicalKey,
+            name = cleanName,
+            quantity = if (isStaple) maxOf(1.0, sanitizedQty) else sanitizedQty,
+            unit = cleanUnit,
+            isStaple = isStaple
+        )
+        val isPresent = isStaple || sanitizedQty > 0.0
+        val staleMapKeys = current.pantryItems
+            .filter { item ->
                 val existingCanonical = IngredientNameNormalizer.canonicalKey(item.key)
                     .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
-                existingCanonical == canonicalKey || item.key == canonicalKey
+                (existingCanonical == canonicalKey || item.key == canonicalKey) && item.key != canonicalKey
             }
-            val newItem = PantryItem(
-                key = canonicalKey,
-                name = cleanName,
-                quantity = if (isStaple) maxOf(1.0, sanitizedQty) else sanitizedQty,
-                unit = cleanUnit,
-                isStaple = isStaple
-            )
-            val updatedKeys = syncPantryKeysForEntry(
-                existingKeys = current.pantryKeys,
-                canonicalKey = canonicalKey,
-                isPresent = isStaple || sanitizedQty > 0.0
-            )
-            current.copy(
-                pantryItems = filteredItems + newItem,
-                pantryKeys = updatedKeys
-            )
+            .map { it.key }
+            .toSet()
+        val matchingPantryKeys = current.pantryKeys.filter { existing ->
+            existing == canonicalKey || IngredientNameNormalizer.canonicalKey(existing) == canonicalKey
+        }.toSet()
+
+        val pantryMapPatch = mutableMapOf<String, Any>(
+            canonicalKey to FirestoreMappers.pantryItemToFirestoreMap(newItem)
+        )
+        staleMapKeys.forEach { k -> pantryMapPatch[k] = FieldValue.delete() }
+
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        attachLegacyPantryMigrationIfNeeded(pantryMapPatch, staleMapKeys, payload)
+        payload["pantryItemsMap"] = pantryMapPatch
+        if (isPresent) {
+            payload["pantryKeys"] = FieldValue.arrayUnion(canonicalKey)
+        } else {
+            val keysToRemove = (matchingPantryKeys + canonicalKey).filter { it.isNotBlank() }.distinct()
+            if (keysToRemove.isNotEmpty()) {
+                payload["pantryKeys"] = FieldValue.arrayRemove(*keysToRemove.toTypedArray())
+            }
         }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun adjustPantryItemQuantity(key: String, delta: Double) {
@@ -947,33 +1126,54 @@ class FirestoreMealRepository(
             .ifBlank { key.trim().lowercase(Locale.GERMAN) }
         if (canonicalTarget.isBlank()) return
 
-        updateShoppingState { current ->
-            val resolved = current.resolvedPantryItems()
-            val targetItem = resolved.firstOrNull { item ->
+        val current = shoppingState.value
+        val resolved = current.resolvedPantryItems()
+        val targetItem = resolved.firstOrNull { item ->
+            val itemCanonical = IngredientNameNormalizer.canonicalKey(item.key)
+                .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
+            item.key == key || itemCanonical == canonicalTarget
+        } ?: return
+
+        val rawNewQty = maxOf(0.0, targetItem.quantity + delta)
+        val newQty = if (rawNewQty < 1e-6) 0.0 else rawNewQty
+        val updatedItem = targetItem.copy(key = canonicalTarget, quantity = newQty)
+        val isPresent = updatedItem.isStaple || newQty > 0.0
+
+        val staleMapKeys = current.pantryItems
+            .filter { item ->
                 val itemCanonical = IngredientNameNormalizer.canonicalKey(item.key)
                     .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
-                item.key == key || itemCanonical == canonicalTarget
-            } ?: return@updateShoppingState current
-
-            val rawNewQty = maxOf(0.0, targetItem.quantity + delta)
-            val newQty = if (rawNewQty < 1e-6) 0.0 else rawNewQty
-            val updatedItem = targetItem.copy(key = canonicalTarget, quantity = newQty)
-
-            val filteredItems = current.pantryItems.filterNot { item ->
-                val itemCanonical = IngredientNameNormalizer.canonicalKey(item.key)
-                    .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
-                item.key == key || itemCanonical == canonicalTarget
+                (item.key == key || itemCanonical == canonicalTarget) && item.key != canonicalTarget
             }
-            val updatedKeys = syncPantryKeysForEntry(
-                existingKeys = current.pantryKeys,
-                canonicalKey = canonicalTarget,
-                isPresent = updatedItem.isStaple || newQty > 0.0
-            )
-            current.copy(
-                pantryItems = filteredItems + updatedItem,
-                pantryKeys = updatedKeys
-            )
+            .map { it.key }
+            .toSet()
+        val matchingPantryKeys = current.pantryKeys.filter { existing ->
+            existing == key || existing == canonicalTarget ||
+                IngredientNameNormalizer.canonicalKey(existing) == canonicalTarget
+        }.toSet()
+
+        val pantryMapPatch = mutableMapOf<String, Any>(
+            canonicalTarget to FirestoreMappers.pantryItemToFirestoreMap(updatedItem)
+        )
+        staleMapKeys.forEach { k -> pantryMapPatch[k] = FieldValue.delete() }
+
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        attachLegacyPantryMigrationIfNeeded(pantryMapPatch, staleMapKeys, payload)
+        payload["pantryItemsMap"] = pantryMapPatch
+        if (isPresent) {
+            payload["pantryKeys"] = FieldValue.arrayUnion(canonicalTarget)
+        } else {
+            val keysToRemove = (matchingPantryKeys + canonicalTarget).filter { it.isNotBlank() }.distinct()
+            if (keysToRemove.isNotEmpty()) {
+                payload["pantryKeys"] = FieldValue.arrayRemove(*keysToRemove.toTypedArray())
+            }
         }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun removePantryItem(key: String) {
@@ -981,22 +1181,45 @@ class FirestoreMealRepository(
             .ifBlank { key.trim().lowercase(Locale.GERMAN) }
         if (canonicalTarget.isBlank()) return
 
-        updateShoppingState { current ->
-            val updatedItems = current.pantryItems.filterNot { item ->
+        val current = shoppingState.value
+        val mapKeysToDelete = current.pantryItems
+            .filter { item ->
                 val itemCanonical = IngredientNameNormalizer.canonicalKey(item.key)
                     .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
                 item.key == key || itemCanonical == canonicalTarget
             }
-            val updatedKeys = syncPantryKeysForEntry(
-                existingKeys = current.pantryKeys,
-                canonicalKey = canonicalTarget,
-                isPresent = false
-            )
-            current.copy(
-                pantryItems = updatedItems,
-                pantryKeys = updatedKeys
-            )
+            .map { it.key }
+            .toMutableSet()
+            .apply {
+                add(canonicalTarget)
+                if (key.isNotBlank()) add(key.trim())
+            }
+        val pantryKeysToRemove = current.pantryKeys
+            .filter { existing ->
+                existing == key || existing == canonicalTarget ||
+                    IngredientNameNormalizer.canonicalKey(existing) == canonicalTarget
+            }
+            .toMutableSet()
+            .apply {
+                add(canonicalTarget)
+                if (key.isNotBlank()) add(key.trim())
+            }
+
+        val pantryMapPatch = mutableMapOf<String, Any>()
+        mapKeysToDelete.forEach { k -> pantryMapPatch[k] = FieldValue.delete() }
+
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        attachLegacyPantryMigrationIfNeeded(pantryMapPatch, mapKeysToDelete, payload)
+        payload["pantryItemsMap"] = pantryMapPatch
+        if (pantryKeysToRemove.isNotEmpty()) {
+            payload["pantryKeys"] = FieldValue.arrayRemove(*pantryKeysToRemove.toTypedArray())
         }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun processPastMealConsumption() {
@@ -1016,52 +1239,48 @@ class FirestoreMealRepository(
         currentShopping: ShoppingStateData
     ) {
         val dishesById = dishes.associateBy { it.id }
-        val preview = applyPastMealConsumption(
+        val updated = applyPastMealConsumption(
             current = currentShopping,
             dayPlans = dayPlans,
             dishesById = dishesById
         )
-        if (preview == currentShopping) return
+        if (updated == currentShopping) return
         if (!isProcessingConsumption.compareAndSet(false, true)) return
 
-        val userTag = currentUserTag()
-        firestore.runTransaction { tx ->
-            val snapshot = tx.get(shoppingStateDoc)
-            val latest = FirestoreMappers.shoppingStateFromFirestoreMap(snapshot.data)
-            val updated = applyPastMealConsumption(
-                current = latest,
-                dayPlans = dayPlans,
-                dishesById = dishesById
-            )
-            if (updated != latest) {
-                tx.set(
-                    shoppingStateDoc,
-                    FirestoreMappers.shoppingStateToFirestoreMap(
-                        state = updated,
-                        updatedAt = System.currentTimeMillis(),
-                        updatedBy = userTag
-                    ),
-                    SetOptions.merge()
-                )
-            }
-            null
-        }.addOnCompleteListener {
-            isProcessingConsumption.set(false)
-        }.addOnFailureListener(::handleFirestoreError)
-    }
-
-    private fun syncPantryKeysForEntry(
-        existingKeys: Set<String>,
-        canonicalKey: String,
-        isPresent: Boolean
-    ): Set<String> {
-        val filtered = existingKeys.filterNot { existing ->
-            existing == canonicalKey || IngredientNameNormalizer.canonicalKey(existing) == canonicalKey
-        }.toMutableSet()
-        if (isPresent) {
-            filtered.add(canonicalKey)
+        val oldPantryByKey = currentShopping.pantryItems.associateBy { it.key }
+        val changedPantryItems = updated.pantryItems.filter { item ->
+            oldPantryByKey[item.key] != item
         }
-        return filtered
+        val removedPantryKeys = (currentShopping.pantryKeys - updated.pantryKeys)
+            .filter { it.isNotBlank() }
+        val addedSlots = (updated.consumedMealSlots - currentShopping.consumedMealSlots)
+            .filter { it.isNotBlank() }
+        val prunedSlots = currentShopping.consumedMealSlots - updated.consumedMealSlots
+
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        if (changedPantryItems.isNotEmpty()) {
+            val pantryMapPatch = mutableMapOf<String, Any>()
+            changedPantryItems.forEach { item ->
+                pantryMapPatch[item.key] = FirestoreMappers.pantryItemToFirestoreMap(item)
+            }
+            attachLegacyPantryMigrationIfNeeded(pantryMapPatch, emptySet(), payload)
+            payload["pantryItemsMap"] = pantryMapPatch
+        }
+        if (removedPantryKeys.isNotEmpty()) {
+            payload["pantryKeys"] = FieldValue.arrayRemove(*removedPantryKeys.toTypedArray())
+        }
+        if (prunedSlots.isNotEmpty()) {
+            payload["consumedMealSlots"] = updated.consumedMealSlots.sorted()
+        } else if (addedSlots.isNotEmpty()) {
+            payload["consumedMealSlots"] = FieldValue.arrayUnion(*addedSlots.toTypedArray())
+        }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnCompleteListener { isProcessingConsumption.set(false) }
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun applyPantryCheckBatch(
@@ -1069,17 +1288,47 @@ class FirestoreMealRepository(
         checkedKeysToAdd: Set<String>,
         pantryKeysToAdd: Set<String>
     ) {
-        if (checkedKeysToAdd.isEmpty() && pantryKeysToAdd.isEmpty()) return
+        val cleanChecked = checkedKeysToAdd.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val normalizedPantry = pantryKeysToAdd
+            .map { raw ->
+                IngredientNameNormalizer.canonicalKey(raw)
+                    .ifBlank { raw.trim().lowercase(Locale.GERMAN) }
+            }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (cleanChecked.isEmpty() && normalizedPantry.isEmpty()) return
+
+        val weekIso = weekStart.toString()
         val currentWeek = LocalDate.now().startOfWeekMonday()
-        updateShoppingState { current ->
-            applyPantryCheckToState(
-                current = current,
-                weekStart = weekStart,
-                currentWeek = currentWeek,
-                checkedKeysToAdd = checkedKeysToAdd,
-                pantryKeysToAdd = pantryKeysToAdd
-            )
+        val current = shoppingState.value
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+
+        if (cleanChecked.isNotEmpty()) {
+            val weekPatch = mutableMapOf<String, Any>()
+            val isLegacySingleList = current.checkedKeysByWeek.isEmpty() && current.checkedKeys.isNotEmpty()
+            if (isLegacySingleList && weekStart == currentWeek) {
+                weekPatch[weekIso] = (current.checkedKeys + cleanChecked).sorted()
+            } else {
+                if (isLegacySingleList && weekStart != currentWeek) {
+                    weekPatch[currentWeek.toString()] = current.checkedKeys.sorted()
+                }
+                weekPatch[weekIso] = FieldValue.arrayUnion(*cleanChecked.toTypedArray())
+            }
+            payload["checkedKeysByWeek"] = weekPatch
+            if (weekStart == currentWeek) {
+                payload["checkedKeys"] = FieldValue.arrayUnion(*cleanChecked.toTypedArray())
+            }
         }
+
+        if (normalizedPantry.isNotEmpty()) {
+            payload["pantryKeys"] = FieldValue.arrayUnion(*normalizedPantry.toTypedArray())
+        }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
         awardChefProgress(ChefXpRewards.SHOPPING_ITEM_CHECKED, ChefStatFields.SHOPPING_ITEMS_CHECKED)
     }
 
@@ -1105,21 +1354,35 @@ class FirestoreMealRepository(
                 category = IngredientCategoryMapper.detectCategory(name)
             )
         }
-        updateShoppingState { current ->
-            val combinedRecent = (valid.map { it.first } + current.recentManualExtras)
-                .distinctBy { it.lowercase() }
-                .take(12)
-            current.copy(
-                manualItems = current.manualItems + newItems,
-                recentManualExtras = combinedRecent
-            )
+        val combinedRecent = (valid.map { it.first } + shoppingState.value.recentManualExtras)
+            .distinctBy { it.lowercase() }
+            .take(12)
+
+        val manualMapPatch = mutableMapOf<String, Any>()
+        newItems.forEach { item ->
+            manualMapPatch[item.id] = FirestoreMappers.manualShoppingItemToFirestoreMap(item)
         }
+        val payload = mutableMapOf<String, Any>(
+            "recentManualExtras" to combinedRecent,
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        attachLegacyManualMigrationIfNeeded(manualMapPatch, emptySet(), payload)
+        payload["manualItemsMap"] = manualMapPatch
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun addDishIngredientsToShoppingList(
         dish: Dish,
         portionMultiplier: Double
-    ): Int {
+    ): Int = addDishIngredientsReturningIds(dish, portionMultiplier).size
+
+    suspend fun addDishIngredientsReturningIds(
+        dish: Dish,
+        portionMultiplier: Double = 1.0
+    ): List<String> {
         val multiplier = portionMultiplier.takeIf { it > 0.0 } ?: 1.0
         val pantryRaw = shoppingState.value.pantryKeys
         val pantryCanonical = pantryRaw
@@ -1164,47 +1427,95 @@ class FirestoreMealRepository(
             )
         }
 
-        if (newItems.isEmpty()) return 0
+        if (newItems.isEmpty()) return emptyList()
 
-        updateShoppingState { current ->
-            current.copy(manualItems = current.manualItems + newItems)
+        val manualMapPatch = mutableMapOf<String, Any>()
+        newItems.forEach { item ->
+            manualMapPatch[item.id] = FirestoreMappers.manualShoppingItemToFirestoreMap(item)
         }
-        return newItems.size
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        attachLegacyManualMigrationIfNeeded(manualMapPatch, emptySet(), payload)
+        payload["manualItemsMap"] = manualMapPatch
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
+
+        return newItems.map { it.id }
     }
 
     override suspend fun toggleManualShoppingItem(id: String) {
-        val wasChecked = shoppingState.value.manualItems.firstOrNull { it.id == id }?.isChecked ?: false
-        updateShoppingState { current ->
-            current.copy(
-                manualItems = current.manualItems.map { item ->
-                    if (item.id == id) item.copy(isChecked = !item.isChecked) else item
-                }
-            )
-        }
+        val existing = shoppingState.value.manualItems.firstOrNull { it.id == id } ?: return
+        val wasChecked = existing.isChecked
+        val updatedItem = existing.copy(isChecked = !wasChecked)
+
+        val manualMapPatch = mutableMapOf<String, Any>(
+            id to FirestoreMappers.manualShoppingItemToFirestoreMap(updatedItem)
+        )
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        attachLegacyManualMigrationIfNeeded(manualMapPatch, emptySet(), payload)
+        payload["manualItemsMap"] = manualMapPatch
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
+
         if (!wasChecked) {
             awardChefProgress(ChefXpRewards.SHOPPING_ITEM_CHECKED, ChefStatFields.SHOPPING_ITEMS_CHECKED)
         }
     }
 
     override suspend fun removeManualShoppingItem(id: String) {
-        updateShoppingState { current ->
-            current.copy(manualItems = current.manualItems.filterNot { it.id == id })
-        }
+        removeManualShoppingItems(listOf(id))
+    }
+
+    suspend fun removeManualShoppingItems(ids: Collection<String>) {
+        val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (cleanIds.isEmpty()) return
+
+        val manualMapPatch = mutableMapOf<String, Any>()
+        cleanIds.forEach { id -> manualMapPatch[id] = FieldValue.delete() }
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        attachLegacyManualMigrationIfNeeded(manualMapPatch, cleanIds, payload)
+        payload["manualItemsMap"] = manualMapPatch
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun clearCheckedShoppingItems(weekStart: LocalDate) {
         val weekIso = weekStart.toString()
         val currentWeek = LocalDate.now().startOfWeekMonday()
-        updateShoppingState { current ->
-            val updatedMap = current.checkedKeysByWeek.toMutableMap().apply {
-                put(weekIso, emptySet())
-            }
-            current.copy(
-                checkedKeys = if (weekStart == currentWeek) emptySet() else current.checkedKeys,
-                checkedKeysByWeek = updatedMap,
-                manualItems = current.manualItems.filterNot { it.isChecked }
-            )
+        val checkedManualIds = shoppingState.value.manualItems
+            .filter { it.isChecked }
+            .map { it.id }
+            .toSet()
+
+        val payload = mutableMapOf<String, Any>(
+            "checkedKeysByWeek" to mapOf(weekIso to emptyList<String>()),
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        if (weekStart == currentWeek) {
+            payload["checkedKeys"] = emptyList<String>()
         }
+
+        val manualMapPatch = mutableMapOf<String, Any>()
+        checkedManualIds.forEach { id -> manualMapPatch[id] = FieldValue.delete() }
+        attachLegacyManualMigrationIfNeeded(manualMapPatch, checkedManualIds, payload)
+        if (manualMapPatch.isNotEmpty()) {
+            payload["manualItemsMap"] = manualMapPatch
+        }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun restoreShoppingSnapshot(
@@ -1214,16 +1525,29 @@ class FirestoreMealRepository(
     ) {
         val weekIso = weekStart.toString()
         val currentWeek = LocalDate.now().startOfWeekMonday()
-        updateShoppingState { current ->
-            val updatedMap = current.checkedKeysByWeek.toMutableMap().apply {
-                put(weekIso, checkedKeys)
-            }
-            current.copy(
-                checkedKeys = if (weekStart == currentWeek) checkedKeys else current.checkedKeys,
-                checkedKeysByWeek = updatedMap,
-                manualItems = manualItems
-            )
+        val payload = mutableMapOf<String, Any>(
+            "checkedKeysByWeek" to mapOf(weekIso to checkedKeys.sorted()),
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        if (weekStart == currentWeek) {
+            payload["checkedKeys"] = checkedKeys.sorted()
         }
+
+        val manualMapPatch = mutableMapOf<String, Any>()
+        manualItems.forEach { item ->
+            val id = item.id.trim()
+            if (id.isNotEmpty()) {
+                manualMapPatch[id] = FirestoreMappers.manualShoppingItemToFirestoreMap(item.copy(id = id))
+            }
+        }
+        attachLegacyManualMigrationIfNeeded(manualMapPatch, emptySet(), payload)
+        if (manualMapPatch.isNotEmpty()) {
+            payload["manualItemsMap"] = manualMapPatch
+        }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener(::handleWriteError)
     }
 
     override suspend fun importSampleDishes(): Int {
@@ -1244,24 +1568,23 @@ class FirestoreMealRepository(
             )
         }
 
-        val currentShopping = shoppingState.value
         val normalizedSeedPantryKeys = seedSnapshot.pantryIngredientKeys
             .map { key -> IngredientNameNormalizer.canonicalKey(key).ifBlank { key } }
             .filter { it.isNotBlank() }
-        val mergedPantry = currentShopping.pantryKeys + normalizedSeedPantryKeys
-        if (mergedPantry != currentShopping.pantryKeys || currentShopping.pantryKeys.isEmpty()) {
+            .distinct()
+        if (normalizedSeedPantryKeys.isNotEmpty()) {
             batch.set(
                 shoppingStateDoc,
-                FirestoreMappers.shoppingStateToFirestoreMap(
-                    state = currentShopping.copy(pantryKeys = mergedPantry),
-                    updatedAt = now,
-                    updatedBy = userTag
+                mapOf(
+                    "pantryKeys" to FieldValue.arrayUnion(*normalizedSeedPantryKeys.toTypedArray()),
+                    "updatedAt" to now,
+                    "updatedBy" to userTag
                 ),
                 SetOptions.merge()
             )
         }
 
-        if (dayPlansState.value.isEmpty()) {
+        if (dayPlansState.value.values.all { it.slots.isEmpty() }) {
             seedSnapshot.dayPlans.values.forEach { dto ->
                 val domainPlan = dto.toDomain().copy(updatedAt = now, updatedBy = userTag)
                 batch.set(
@@ -1271,7 +1594,7 @@ class FirestoreMealRepository(
             }
         }
 
-        batch.commit().addOnFailureListener(::handleFirestoreError)
+        batch.commit().addOnFailureListener(::handleWriteError)
         return dishesToImport.size
     }
 
@@ -1307,9 +1630,9 @@ class FirestoreMealRepository(
                     "updatedBy" to userTag
                 )
                 swipeSessionDoc.set(fallback, SetOptions.merge())
-                    .addOnFailureListener(::handleFirestoreError)
+                    .addOnFailureListener(::handleWriteError)
             } else {
-                handleFirestoreError(error)
+                handleWriteError(error)
             }
         }
         if (isNewMatch) {
@@ -1332,7 +1655,7 @@ class FirestoreMealRepository(
         ).addOnFailureListener { error ->
             val firestoreEx = error as? FirebaseFirestoreException
             if (firestoreEx?.code != FirebaseFirestoreException.Code.NOT_FOUND) {
-                handleFirestoreError(error)
+                handleWriteError(error)
             }
         }
     }
@@ -1349,23 +1672,74 @@ class FirestoreMealRepository(
             participantInitials = emptyMap()
         )
         swipeSessionDoc.set(FirestoreMappers.swipeSessionToFirestoreMap(fresh))
-            .addOnFailureListener(::handleFirestoreError)
+            .addOnFailureListener(::handleWriteError)
     }
 
-    private fun updateShoppingState(transform: (ShoppingStateData) -> ShoppingStateData) {
-        val userTag = currentUserTag()
-        firestore.runTransaction { tx ->
-            val snapshot = tx.get(shoppingStateDoc)
-            val current = FirestoreMappers.shoppingStateFromFirestoreMap(snapshot.data)
-            val updated = transform(current)
-            val now = System.currentTimeMillis()
-            tx.set(
-                shoppingStateDoc,
-                FirestoreMappers.shoppingStateToFirestoreMap(updated, now, userTag),
-                SetOptions.merge()
-            )
-            null
-        }.addOnFailureListener(::handleFirestoreError)
+    private fun migrateLegacyShoppingArraysIfNeeded(rawData: Map<String, Any?>?) {
+        val hasLegacyManual = FirestoreMappers.hasLegacyManualItems(rawData)
+        val hasLegacyPantry = FirestoreMappers.hasLegacyPantryItems(rawData)
+        if (!hasLegacyManual && !hasLegacyPantry) return
+
+        val payload = mutableMapOf<String, Any>(
+            "updatedAt" to System.currentTimeMillis(),
+            "updatedBy" to currentUserTag()
+        )
+        if (hasLegacyManual) {
+            val existingMapKeys = FirestoreMappers.parseManualItemsMapKeys(rawData)
+            val unmigrated = FirestoreMappers.parseLegacyManualItemsOnly(rawData)
+                .filter { it.id !in existingMapKeys }
+            if (unmigrated.isNotEmpty()) {
+                payload["manualItemsMap"] = unmigrated.associate { item ->
+                    item.id to FirestoreMappers.manualShoppingItemToFirestoreMap(item)
+                }
+            }
+            payload["manualItems"] = FieldValue.delete()
+        }
+        if (hasLegacyPantry) {
+            val existingMapKeys = FirestoreMappers.parsePantryItemsMapKeys(rawData)
+            val unmigrated = FirestoreMappers.parseLegacyPantryItemsOnly(rawData)
+                .filter { it.key !in existingMapKeys }
+            if (unmigrated.isNotEmpty()) {
+                payload["pantryItemsMap"] = unmigrated.associate { item ->
+                    item.key to FirestoreMappers.pantryItemToFirestoreMap(item)
+                }
+            }
+            payload["pantryItems"] = FieldValue.delete()
+        }
+
+        shoppingStateDoc.set(payload, SetOptions.merge())
+            .addOnFailureListener { error ->
+                legacyMigrationTriggered.set(false)
+                handleWriteError(error)
+            }
+    }
+
+    private fun attachLegacyManualMigrationIfNeeded(
+        manualMapPatch: MutableMap<String, Any>,
+        deletedIds: Set<String>,
+        payload: MutableMap<String, Any>
+    ) {
+        val unmigrated = legacyManualItemsRef.get() ?: return
+        unmigrated.forEach { item ->
+            if (item.id !in deletedIds && item.id !in manualMapPatch) {
+                manualMapPatch[item.id] = FirestoreMappers.manualShoppingItemToFirestoreMap(item)
+            }
+        }
+        payload["manualItems"] = FieldValue.delete()
+    }
+
+    private fun attachLegacyPantryMigrationIfNeeded(
+        pantryMapPatch: MutableMap<String, Any>,
+        deletedKeys: Set<String>,
+        payload: MutableMap<String, Any>
+    ) {
+        val unmigrated = legacyPantryItemsRef.get() ?: return
+        unmigrated.forEach { item ->
+            if (item.key !in deletedKeys && item.key !in pantryMapPatch) {
+                pantryMapPatch[item.key] = FirestoreMappers.pantryItemToFirestoreMap(item)
+            }
+        }
+        payload["pantryItems"] = FieldValue.delete()
     }
 
     private fun currentUserTag(): String {
@@ -1373,28 +1747,86 @@ class FirestoreMealRepository(
         return user?.email ?: user?.uid ?: "unknown"
     }
 
-    private fun markSyncActive() {
-        if (_syncStatus.value.accessStatus != SyncAccessStatus.ACTIVE) {
-            _syncStatus.value = SyncStatus(SyncAccessStatus.ACTIVE)
-        }
+    private fun markSourceActive(source: SyncSource) {
+        listenerStatuses[source] = SyncStatus(SyncAccessStatus.ACTIVE)
+        recomputeSyncStatus()
     }
 
-    private fun handleFirestoreError(exception: Exception) {
+    private fun handleWriteError(exception: Exception) {
+        handleSourceError(SyncSource.WRITES, exception)
+    }
+
+    private fun handleSourceError(source: SyncSource, exception: Exception) {
         val firestoreEx = exception as? FirebaseFirestoreException
-        if (firestoreEx?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-            _syncStatus.value = SyncStatus(
+        val status = if (firestoreEx?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            SyncStatus(
                 accessStatus = SyncAccessStatus.PERMISSION_DENIED,
                 errorMessage = "Dieses Google-Konto ist nicht für den Haushalt freigeschaltet (PERMISSION_DENIED)."
             )
         } else {
-            _syncStatus.value = SyncStatus(
+            SyncStatus(
                 accessStatus = SyncAccessStatus.ERROR,
                 errorMessage = exception.localizedMessage ?: "Firestore-Synchronisation fehlgeschlagen."
             )
         }
+        listenerStatuses[source] = status
+        recomputeSyncStatus()
+    }
+
+    private fun recomputeSyncStatus() {
+        _syncStatus.value = resolveAggregateSyncStatus(listenerStatuses.values)
     }
 
     companion object {
+        internal enum class IncrementalChangeType {
+            ADDED,
+            MODIFIED,
+            REMOVED
+        }
+
+        internal data class IncrementalDocChange<T>(
+            val id: String,
+            val type: IncrementalChangeType,
+            val parsedValue: T?
+        )
+
+        private fun DocumentChange.Type.toIncrementalType(): IncrementalChangeType = when (this) {
+            DocumentChange.Type.ADDED -> IncrementalChangeType.ADDED
+            DocumentChange.Type.MODIFIED -> IncrementalChangeType.MODIFIED
+            DocumentChange.Type.REMOVED -> IncrementalChangeType.REMOVED
+        }
+
+        internal fun <T> applyIncrementalChanges(
+            cache: MutableMap<String, T>,
+            initialized: Boolean,
+            changes: List<IncrementalDocChange<T>>
+        ): Boolean {
+            if (initialized && changes.isEmpty()) {
+                return false
+            }
+            for (change in changes) {
+                when (change.type) {
+                    IncrementalChangeType.ADDED,
+                    IncrementalChangeType.MODIFIED -> {
+                        val value = change.parsedValue
+                        if (value != null) {
+                            cache[change.id] = value
+                        } else {
+                            cache.remove(change.id)
+                        }
+                    }
+                    IncrementalChangeType.REMOVED -> {
+                        cache.remove(change.id)
+                    }
+                }
+            }
+            return true
+        }
+
+        internal fun resolveAggregateSyncStatus(statuses: Collection<SyncStatus>): SyncStatus =
+            statuses.firstOrNull { it.accessStatus == SyncAccessStatus.PERMISSION_DENIED }
+                ?: statuses.firstOrNull { it.accessStatus == SyncAccessStatus.ERROR }
+                ?: SyncStatus(SyncAccessStatus.ACTIVE)
         internal fun applyPantryCheckToState(
             current: ShoppingStateData,
             weekStart: LocalDate,

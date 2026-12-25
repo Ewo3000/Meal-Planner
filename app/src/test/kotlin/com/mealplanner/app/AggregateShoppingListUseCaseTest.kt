@@ -7,6 +7,7 @@ import com.mealplanner.app.domain.model.IngredientItem
 import com.mealplanner.app.domain.model.ManualShoppingItem
 import com.mealplanner.app.domain.model.MealSlot
 import com.mealplanner.app.domain.model.MealSlotType
+import com.mealplanner.app.domain.model.PantryItem
 import com.mealplanner.app.domain.usecase.AggregateShoppingListUseCase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -196,5 +197,160 @@ class AggregateShoppingListUseCaseTest {
         )
 
         assertTrue(result.isEmpty())
+    }
+
+    @Test
+    fun `keeps color-distinct ingredient varieties separate during shopping aggregation`() {
+        val monday = LocalDate.of(2026, 11, 23)
+        val tuesday = LocalDate.of(2026, 11, 24)
+
+        val dishA = Dish(
+            id = "a",
+            name = "Grünes Curry",
+            ingredients = listOf(
+                IngredientItem("Grüne Bohnen", "250", "g"),
+                IngredientItem("Grüne Currypaste", "2", "EL"),
+                IngredientItem("Rote Linsen", "150", "g")
+            )
+        )
+        val dishB = Dish(
+            id = "b",
+            name = "Burrito Bowl",
+            ingredients = listOf(
+                IngredientItem("Schwarze Bohnen", "1", "Dose"),
+                IngredientItem("Rote Currypaste", "1", "EL"),
+                IngredientItem("Braune Linsen", "200", "g")
+            )
+        )
+
+        val result = useCase(
+            weekStart = monday,
+            dayPlans = mapOf(
+                monday to DayPlan(monday, mapOf(MealSlotType.DINNER to MealSlot("a"))),
+                tuesday to DayPlan(tuesday, mapOf(MealSlotType.DINNER to MealSlot("b")))
+            ),
+            dishesById = mapOf("a" to dishA, "b" to dishB),
+            checkedKeys = emptySet(),
+            pantryKeys = emptySet(),
+            manualItems = emptyList()
+        )
+
+        assertEquals(6, result.size)
+        assertTrue(result.any { it.key == "grüne bohnen" && it.amountSummary == "250 g" })
+        assertTrue(result.any { it.key == "schwarze bohnen" && it.amountSummary == "1 Dose" })
+        assertTrue(result.any { it.key == "grüne currypaste" && it.amountSummary == "2 EL" })
+        assertTrue(result.any { it.key == "rote currypaste" && it.amountSummary == "1 EL" })
+        assertTrue(result.any { it.key == "rote linsen" && it.amountSummary == "150 g" })
+        assertTrue(result.any { it.key == "braune linsen" && it.amountSummary == "200 g" })
+    }
+
+    @Test
+    fun `does not mark incompatible pantry units as at home while preserving matching units and staples`() {
+        val monday = LocalDate.of(2026, 11, 23)
+        val tuesday = LocalDate.of(2026, 11, 24)
+
+        val dishA = Dish(
+            id = "a",
+            name = "Tomaten-Pfanne",
+            ingredients = listOf(
+                IngredientItem("Gehackte Tomaten", "800", "g"),
+                IngredientItem("Kartoffeln", "1,2", "kg"),
+                IngredientItem("Kichererbsen", "4", "Dosen"),
+                IngredientItem("Mais", "1", "Dose"),
+                IngredientItem("Linsen", "", ""),
+                IngredientItem("Salz", "1", "TL")
+            )
+        )
+        val dishB = Dish(
+            id = "b",
+            name = "Salat",
+            ingredients = listOf(
+                IngredientItem("Kichererbsen", "400", "g"),
+                IngredientItem("Mais", "1", "Dose")
+            )
+        )
+
+        val pantryItems = listOf(
+            PantryItem(key = "gehackte tomaten", name = "Gehackte Tomaten", quantity = 1.0, unit = "Dose", isStaple = false),
+            PantryItem(key = "kartoffeln", name = "Kartoffeln", quantity = 1.0, unit = "Stück", isStaple = false),
+            PantryItem(key = "kichererbsen", name = "Kichererbsen", quantity = 2.0, unit = "Dose", isStaple = false),
+            PantryItem(key = "mais", name = "Mais", quantity = 2.0, unit = "Dose", isStaple = false),
+            PantryItem(key = "linsen", name = "Linsen", quantity = 1.0, unit = "Packung", isStaple = false),
+            PantryItem(key = "salz", name = "Salz", quantity = 1.0, unit = "", isStaple = true)
+        )
+
+        val result = useCase(
+            weekStart = monday,
+            dayPlans = mapOf(
+                monday to DayPlan(monday, mapOf(MealSlotType.DINNER to MealSlot("a"))),
+                tuesday to DayPlan(tuesday, mapOf(MealSlotType.DINNER to MealSlot("b")))
+            ),
+            dishesById = mapOf("a" to dishA, "b" to dishB),
+            checkedKeys = emptySet(),
+            pantryKeys = emptySet(),
+            manualItems = emptyList(),
+            pantryItems = pantryItems
+        )
+
+        assertFalse(result.first { it.name == "Gehackte Tomaten" }.isAtHome)
+        assertFalse(result.first { it.name == "Kartoffeln" }.isAtHome)
+        assertFalse(result.first { it.name == "Kichererbsen" }.isAtHome)
+        assertTrue(result.first { it.name == "Mais" }.isAtHome)
+        assertTrue(result.first { it.name == "Linsen" }.isAtHome)
+        assertTrue(result.first { it.name == "Salz" }.isAtHome)
+    }
+
+    @Test
+    fun `preserves duplicate unparseable amounts and scales parseable amounts in mixed convertible fallback`() {
+        val monday = LocalDate.of(2026, 11, 23)
+        val tuesday = LocalDate.of(2026, 11, 24)
+        val wednesday = LocalDate.of(2026, 11, 25)
+
+        val dishA = Dish(
+            id = "a",
+            name = "Tofu-Bowl",
+            ingredients = listOf(
+                IngredientItem("Tofu", "ca. 200", "g"),
+                IngredientItem("Knoblauch", "1-2", "Zehen")
+            )
+        )
+        val dishB = Dish(
+            id = "b",
+            name = "Tofu-Curry",
+            ingredients = listOf(
+                IngredientItem("Tofu", "ca. 200", "g"),
+                IngredientItem("Nudeln", "ca. 150", "g"),
+                IngredientItem("Knoblauch", "1-2", "Zehen")
+            )
+        )
+        val dishC = Dish(
+            id = "c",
+            name = "Pasta",
+            ingredients = listOf(
+                IngredientItem("Nudeln", "200", "g")
+            )
+        )
+
+        val result = useCase(
+            weekStart = monday,
+            dayPlans = mapOf(
+                monday to DayPlan(monday, mapOf(MealSlotType.DINNER to MealSlot("a", portionMultiplier = 1.0))),
+                tuesday to DayPlan(tuesday, mapOf(MealSlotType.DINNER to MealSlot("b", portionMultiplier = 1.0))),
+                wednesday to DayPlan(wednesday, mapOf(MealSlotType.DINNER to MealSlot("c", portionMultiplier = 2.0)))
+            ),
+            dishesById = mapOf("a" to dishA, "b" to dishB, "c" to dishC),
+            checkedKeys = emptySet(),
+            pantryKeys = emptySet(),
+            manualItems = emptyList()
+        )
+
+        val tofu = result.first { it.key == "tofu" }
+        assertEquals("ca. 200 g + ca. 200 g", tofu.amountSummary)
+
+        val noodles = result.first { it.key == "nudeln" }
+        assertEquals("ca. 150 g + 400 g", noodles.amountSummary)
+
+        val garlic = result.first { it.key == "knoblauch" }
+        assertEquals("1-2 Zehen + 1-2 Zehen", garlic.amountSummary)
     }
 }

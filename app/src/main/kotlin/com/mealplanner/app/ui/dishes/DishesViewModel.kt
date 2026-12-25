@@ -3,6 +3,7 @@ package com.mealplanner.app.ui.dishes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.mealplanner.app.data.firestore.FirestoreMealRepository
 import com.mealplanner.app.data.media.FridgeAiRecipeSuggester
 import com.mealplanner.app.data.media.ImportedJsonRecipe
 import com.mealplanner.app.di.AppContainer
@@ -89,8 +90,9 @@ sealed interface DishesEvent {
     data class IngredientsAddedToShoppingList(
         val message: String,
         val weekStart: LocalDate,
-        val previousCheckedKeys: Set<String>,
-        val previousManualItems: List<ManualShoppingItem>
+        val previousCheckedKeys: Set<String> = emptySet(),
+        val previousManualItems: List<ManualShoppingItem> = emptyList(),
+        val addedManualItemIds: List<String> = emptyList()
     ) : DishesEvent
 }
 
@@ -109,6 +111,7 @@ class DishesViewModel(
     private val fridgeDraft = MutableStateFlow(FridgeDraftState())
     private val modalState = MutableStateFlow(DishesModalState())
     private var aiSuggestionJob: Job? = null
+    private var lastAddedManualItemIds: List<String> = emptyList()
 
     private val _events = MutableSharedFlow<DishesEvent>()
     val events: SharedFlow<DishesEvent> = _events.asSharedFlow()
@@ -371,21 +374,35 @@ class DishesViewModel(
     fun addDishIngredientsToShoppingList(dish: Dish, portionMultiplier: Double = 1.0) {
         viewModelScope.launch {
             val currentWeek = LocalDate.now().startOfWeekMonday()
-            val previousChecked = runCatching { repository.checkedShoppingKeys.first() }.getOrDefault(emptySet())
-            val previousManual = runCatching { repository.manualShoppingItems.first() }.getOrDefault(emptyList())
-            val addedCount = repository.addDishIngredientsToShoppingList(dish, portionMultiplier)
-            if (addedCount > 0) {
-                val message = if (addedCount == 1) {
+            val addedIds = if (repository is FirestoreMealRepository) {
+                repository.addDishIngredientsReturningIds(dish, portionMultiplier)
+            } else {
+                val beforeIds = runCatching { repository.manualShoppingItems.first() }
+                    .getOrDefault(emptyList())
+                    .map { it.id }
+                    .toSet()
+                val addedCount = repository.addDishIngredientsToShoppingList(dish, portionMultiplier)
+                if (addedCount > 0) {
+                    runCatching { repository.manualShoppingItems.first() }
+                        .getOrDefault(emptyList())
+                        .map { it.id }
+                        .filter { it !in beforeIds }
+                } else {
+                    emptyList()
+                }
+            }
+            if (addedIds.isNotEmpty()) {
+                lastAddedManualItemIds = addedIds
+                val message = if (addedIds.size == 1) {
                     "1 Zutat auf die Einkaufsliste gesetzt"
                 } else {
-                    "$addedCount Zutaten auf die Einkaufsliste gesetzt"
+                    "${addedIds.size} Zutaten auf die Einkaufsliste gesetzt"
                 }
                 _events.emit(
                     DishesEvent.IngredientsAddedToShoppingList(
                         message = message,
                         weekStart = currentWeek,
-                        previousCheckedKeys = previousChecked,
-                        previousManualItems = previousManual
+                        addedManualItemIds = addedIds
                     )
                 )
             }
@@ -395,14 +412,20 @@ class DishesViewModel(
     fun undoAddDishIngredients(
         weekStart: LocalDate,
         previousCheckedKeys: Set<String>,
-        previousManualItems: List<ManualShoppingItem>
+        previousManualItems: List<ManualShoppingItem>,
+        addedManualItemIds: List<String> = lastAddedManualItemIds
     ) {
+        val idsToRemove = addedManualItemIds.ifEmpty { lastAddedManualItemIds }
+        if (idsToRemove.isEmpty()) return
+        if (idsToRemove == lastAddedManualItemIds) {
+            lastAddedManualItemIds = emptyList()
+        }
         viewModelScope.launch {
-            repository.restoreShoppingSnapshot(
-                weekStart = weekStart,
-                checkedKeys = previousCheckedKeys,
-                manualItems = previousManualItems
-            )
+            if (repository is FirestoreMealRepository) {
+                repository.removeManualShoppingItems(idsToRemove)
+            } else {
+                idsToRemove.forEach { id -> repository.removeManualShoppingItem(id) }
+            }
         }
     }
 

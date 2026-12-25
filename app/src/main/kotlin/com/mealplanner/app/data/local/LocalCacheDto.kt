@@ -10,6 +10,7 @@ import com.mealplanner.app.domain.model.IngredientItem
 import com.mealplanner.app.domain.model.ManualShoppingItem
 import com.mealplanner.app.domain.model.MealSlot
 import com.mealplanner.app.domain.model.MealSlotType
+import com.mealplanner.app.domain.model.PantryItem
 import kotlinx.serialization.Serializable
 import java.time.LocalDate
 
@@ -72,6 +73,29 @@ data class ManualShoppingItemDto(
     val amount: String = "",
     val isChecked: Boolean = false,
     val category: String? = null
+)
+
+@Keep
+@Serializable
+data class PantryItemDto(
+    val key: String,
+    val name: String,
+    val quantity: Double = 1.0,
+    val unit: String = "",
+    val isStaple: Boolean = false
+)
+
+@Keep
+@Serializable
+data class WidgetAggregationSourceDto(
+    val sourceWeekStartIso: String = "",
+    val dishes: List<DishDto> = emptyList(),
+    val dayPlans: Map<String, DayPlanDto> = emptyMap(),
+    val checkedKeys: Set<String> = emptySet(),
+    val checkedKeysByWeek: Map<String, Set<String>> = emptyMap(),
+    val pantryKeys: Set<String> = emptySet(),
+    val pantryItems: List<PantryItemDto> = emptyList(),
+    val manualItems: List<ManualShoppingItemDto> = emptyList()
 )
 
 @Keep
@@ -274,4 +298,20 @@ fun ManualShoppingItem.toDto(): ManualShoppingItemDto = ManualShoppingItemDto(
     amount = amount,
     isChecked = isChecked,
     category = category.name
+)
+
+fun PantryItemDto.toDomain(): PantryItem = PantryItem(
+    key = key,
+    name = name,
+    quantity = quantity,
+    unit = unit,
+    isStaple = isStaple
+)
+
+fun PantryItem.toDto(): PantryItemDto = PantryItemDto(
+    key = key,
+    name = name,
+    quantity = quantity,
+    unit = unit,
+    isStaple = isStaple
 )

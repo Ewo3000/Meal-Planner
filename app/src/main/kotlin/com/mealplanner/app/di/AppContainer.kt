@@ -65,6 +65,9 @@ class AppContainer(context: Context) {
         externalScope = appScope,
         onWidgetCacheUpdated = { diff -> WidgetUpdateScheduler.updateWidgetsForDiff(appContext, diff) }
     )
+
+    fun hasActiveRealtimeSync(): Boolean =
+        (mealRepository as? FirestoreMealRepository)?.hasActiveRealtimeSync() == true
     val settingsRepository: SettingsRepository = DataStoreSettingsRepository(appContext)
     val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager() }
 

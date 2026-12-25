@@ -7,8 +7,10 @@ import com.mealplanner.app.domain.usecase.IngredientAmountUtils
 import com.mealplanner.app.domain.usecase.IngredientNameNormalizer
 import com.mealplanner.app.domain.usecase.IngredientParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class IngredientParserTest {
@@ -256,5 +258,98 @@ class IngredientParserTest {
         assertEquals("ml", textRecipe.ingredients[1].unit)
         assertEquals("Petersilie, glatte", textRecipe.ingredients[2].name)
         assertEquals("Mozzarella (in Scheiben)", textRecipe.ingredients[3].name)
+    }
+
+    @Test
+    fun `matchesPantryKey rejects German compound false positives while preserving singular plural`() {
+        assertFalse(IngredientNameNormalizer.matchesPantryKey("Kokosmilch", "Milch"))
+        assertFalse(IngredientNameNormalizer.matchesPantryKey("Puderzucker", "Zucker"))
+        assertFalse(IngredientNameNormalizer.matchesPantryKey("Vanillezucker", "Zucker"))
+        assertFalse(IngredientNameNormalizer.matchesPantryKey("Erdnussbutter", "Butter"))
+        assertFalse(IngredientNameNormalizer.matchesPantryKey("Süßkartoffeln", "Kartoffeln"))
+        assertFalse(IngredientNameNormalizer.matchesPantryKey("Glasnudeln", "Nudeln"))
+
+        assertTrue(IngredientNameNormalizer.matchesPantryKey("Kartoffel", "Kartoffeln"))
+        assertTrue(IngredientNameNormalizer.matchesPantryKey("Kartoffeln", "Kartoffel"))
+        assertTrue(IngredientNameNormalizer.matchesPantryKey("Zwiebel", "Zwiebeln"))
+        assertTrue(IngredientNameNormalizer.matchesPantryKey("Zwiebeln", "Zwiebel"))
+    }
+
+    @Test
+    fun `canonicalKey preserves color adjectives to keep distinct varieties separate`() {
+        assertNotEquals(
+            IngredientNameNormalizer.canonicalKey("Grüne Bohnen"),
+            IngredientNameNormalizer.canonicalKey("Schwarze Bohnen")
+        )
+        assertNotEquals(
+            IngredientNameNormalizer.canonicalKey("Rote Currypaste"),
+            IngredientNameNormalizer.canonicalKey("Grüne Currypaste")
+        )
+        assertNotEquals(
+            IngredientNameNormalizer.canonicalKey("Rote Linsen"),
+            IngredientNameNormalizer.canonicalKey("Braune Linsen")
+        )
+    }
+
+    @Test
+    fun `parseSmartPaste and parseRecipeLines normalize standalone and mixed unicode fractions`() {
+        val parsed = IngredientParser.parseRecipeLines(
+            listOf(
+                "½ Zitrone",
+                "1½ TL Salz",
+                "1 ½ EL Olivenöl",
+                "¼ Bund Petersilie",
+                "¾ l Gemüsebrühe",
+                "⅓ TL Muskat",
+                "⅔ Tasse Reis",
+                "⅛ TL Cayenne",
+                "⅜ l Milch",
+                "⅝ kg Mehl",
+                "⅞ l Wasser"
+            )
+        )
+
+        assertEquals(11, parsed.size)
+
+        assertEquals("Zitrone", parsed[0].name)
+        assertEquals(0.5, IngredientAmountUtils.parseNumber(parsed[0].amount)!!, 1e-6)
+        assertEquals("", parsed[0].unit)
+
+        assertEquals("Salz", parsed[1].name)
+        assertEquals(1.5, IngredientAmountUtils.parseNumber(parsed[1].amount)!!, 1e-6)
+        assertEquals("TL", parsed[1].unit)
+        assertEquals("3 TL Salz", IngredientAmountUtils.formatScaledLabel(parsed[1].name, parsed[1].amount, parsed[1].unit, 2.0))
+
+        assertEquals("Olivenöl", parsed[2].name)
+        assertEquals(1.5, IngredientAmountUtils.parseNumber(parsed[2].amount)!!, 1e-6)
+        assertEquals("EL", parsed[2].unit)
+        assertEquals("3 EL Olivenöl", IngredientAmountUtils.formatScaledLabel(parsed[2].name, parsed[2].amount, parsed[2].unit, 2.0))
+
+        assertEquals("Petersilie", parsed[3].name)
+        assertEquals(0.25, IngredientAmountUtils.parseNumber(parsed[3].amount)!!, 1e-6)
+        assertEquals("Bund", parsed[3].unit)
+        assertEquals("0,5 Bund Petersilie", IngredientAmountUtils.formatScaledLabel(parsed[3].name, parsed[3].amount, parsed[3].unit, 2.0))
+
+        assertEquals("Gemüsebrühe", parsed[4].name)
+        assertEquals(0.75, IngredientAmountUtils.parseNumber(parsed[4].amount)!!, 1e-6)
+        assertEquals("l", parsed[4].unit)
+
+        assertEquals("Muskat", parsed[5].name)
+        assertEquals(0.33, IngredientAmountUtils.parseNumber(parsed[5].amount)!!, 0.01)
+
+        assertEquals("Reis", parsed[6].name)
+        assertEquals(0.67, IngredientAmountUtils.parseNumber(parsed[6].amount)!!, 0.01)
+
+        assertEquals("Cayenne", parsed[7].name)
+        assertEquals(0.125, IngredientAmountUtils.parseNumber(parsed[7].amount)!!, 1e-6)
+
+        assertEquals("Milch", parsed[8].name)
+        assertEquals(0.375, IngredientAmountUtils.parseNumber(parsed[8].amount)!!, 1e-6)
+
+        assertEquals("Mehl", parsed[9].name)
+        assertEquals(0.625, IngredientAmountUtils.parseNumber(parsed[9].amount)!!, 1e-6)
+
+        assertEquals("Wasser", parsed[10].name)
+        assertEquals(0.875, IngredientAmountUtils.parseNumber(parsed[10].amount)!!, 1e-6)
     }
 }

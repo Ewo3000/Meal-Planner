@@ -43,19 +43,22 @@ import androidx.glance.layout.width
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
+import android.util.Log
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.mealplanner.app.MainActivity
 import com.mealplanner.app.R
-import com.mealplanner.app.data.firestore.FirestoreMappers
 import com.mealplanner.app.data.firestore.FirestorePaths
 import com.mealplanner.app.data.local.LocalMealCache
 import com.mealplanner.app.data.local.WidgetCacheSnapshotDto
 import com.mealplanner.app.data.local.WidgetShoppingItemDto
+import com.mealplanner.app.domain.model.IngredientCategoryMapper
 import com.mealplanner.app.domain.model.startOfWeekMonday
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 
 class ShoppingListWidget : GlanceAppWidget() {
@@ -63,7 +66,7 @@ class ShoppingListWidget : GlanceAppWidget() {
     override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val cache = LocalMealCache(context.applicationContext)
+        val cache = LocalMealCache.from(context)
         val initialSnapshot = runCatching { cache.widgetSnapshotFlow.first() }
             .getOrDefault(WidgetCacheSnapshotDto())
 
@@ -89,70 +92,77 @@ class ToggleWidgetShoppingItemAction : ActionCallback {
         }
         val isManual = parameters[KEY_IS_MANUAL] ?: false
         val manualId = parameters[KEY_MANUAL_ID]
+        val itemName = parameters[KEY_ITEM_NAME].orEmpty().trim()
+        val itemAmount = parameters[KEY_ITEM_AMOUNT].orEmpty().trim()
 
-        // 1. Optimistic local update for snappy UX
-        LocalMealCache(appContext).removeWidgetShoppingItemOptimistically(itemKey)
-        runCatching { ShoppingListWidget().updateAll(appContext) }
+        // Serialize rapid multi-taps on the widget across DataStore + Firestore writes
+        toggleActionMutex.withLock {
+            // 1. Optimistic local update for snappy UX (singleton cache)
+            LocalMealCache.from(appContext).removeWidgetShoppingItemOptimistically(
+                itemKey = itemKey,
+                weekIso = weekIso,
+                isManual = isManual,
+                manualItemId = manualId
+            )
+            runCatching { ShoppingListWidget().updateAll(appContext) }
 
-        // 2. Persist in Firestore if authenticated
-        val currentUser = FirebaseAuth.getInstance().currentUser ?: return
-        runCatching {
-            val firestore = FirebaseFirestore.getInstance()
-            val shoppingDoc = firestore
-                .collection(FirestorePaths.HOUSEHOLDS_COLLECTION)
-                .document(FirestorePaths.SHARED_HOUSEHOLD_ID)
-                .collection(FirestorePaths.SHOPPING_STATE_COLLECTION)
-                .document(FirestorePaths.SHOPPING_CURRENT_DOC)
+            // 2. Persist in Firestore offline-safe (no runTransaction, no blocking .await(), no full re-sync)
+            val currentUser = FirebaseAuth.getInstance().currentUser ?: return
+            runCatching {
+                val firestore = FirebaseFirestore.getInstance()
+                val shoppingDoc = firestore
+                    .collection(FirestorePaths.HOUSEHOLDS_COLLECTION)
+                    .document(FirestorePaths.SHARED_HOUSEHOLD_ID)
+                    .collection(FirestorePaths.SHOPPING_STATE_COLLECTION)
+                    .document(FirestorePaths.SHOPPING_CURRENT_DOC)
 
-            val userTag = currentUser.email ?: currentUser.uid
-            val weekDate = runCatching { LocalDate.parse(weekIso) }
-                .getOrElse { LocalDate.now().startOfWeekMonday() }
-            val currentWeek = LocalDate.now().startOfWeekMonday()
+                val userTag = currentUser.email ?: currentUser.uid
+                val weekDate = runCatching { LocalDate.parse(weekIso) }
+                    .getOrElse { LocalDate.now().startOfWeekMonday() }
+                val currentWeek = LocalDate.now().startOfWeekMonday()
+                val now = System.currentTimeMillis()
 
-            firestore.runTransaction { tx ->
-                val snap = tx.get(shoppingDoc)
-                val state = FirestoreMappers.shoppingStateFromFirestoreMap(snap.data)
-                val updatedState = if (isManual && !manualId.isNullOrBlank()) {
-                    state.copy(
-                        manualItems = state.manualItems.map { item ->
-                            if (item.id == manualId) item.copy(isChecked = true) else item
-                        }
-                    )
-                } else {
-                    val updatedWeekSet = state.checkedKeysForWeek(weekDate, currentWeek) + itemKey
-                    val updatedMap = state.checkedKeysByWeek.toMutableMap().apply {
-                        if (state.checkedKeysByWeek.isEmpty() && state.checkedKeys.isNotEmpty() && weekDate != currentWeek) {
-                            put(currentWeek.toString(), state.checkedKeys)
-                        }
-                        put(weekIso, updatedWeekSet)
+                val payload = mutableMapOf<String, Any>(
+                    "updatedAt" to now,
+                    "updatedBy" to userTag
+                )
+
+                if (isManual && !manualId.isNullOrBlank()) {
+                    val itemPatch: Map<String, Any> = if (itemName.isNotEmpty()) {
+                        mapOf(
+                            "id" to manualId,
+                            "name" to itemName,
+                            "amount" to itemAmount,
+                            "isChecked" to true,
+                            "category" to IngredientCategoryMapper.detectCategory(itemName).name
+                        )
+                    } else {
+                        mapOf("isChecked" to true)
                     }
-                    state.copy(
-                        checkedKeys = if (weekDate == currentWeek) updatedWeekSet else state.checkedKeys,
-                        checkedKeysByWeek = updatedMap
-                    )
+                    payload["manualItemsMap"] = mapOf(manualId to itemPatch)
+                } else {
+                    payload["checkedKeysByWeek"] = mapOf(weekIso to FieldValue.arrayUnion(itemKey))
+                    if (weekDate == currentWeek) {
+                        payload["checkedKeys"] = FieldValue.arrayUnion(itemKey)
+                    }
                 }
 
-                tx.set(
-                    shoppingDoc,
-                    FirestoreMappers.shoppingStateToFirestoreMap(
-                        state = updatedState,
-                        updatedAt = System.currentTimeMillis(),
-                        updatedBy = userTag
-                    ),
-                    SetOptions.merge()
-                )
-                null
-            }.await()
+                shoppingDoc.set(payload, SetOptions.merge())
+                    .addOnFailureListener { error ->
+                        Log.w("ShoppingListWidget", "Widget shopping toggle write failed", error)
+                    }
+            }
         }
-
-        WidgetSyncHelper.syncFromFirestoreAndRefreshWidgets(appContext)
     }
 
     companion object {
+        private val toggleActionMutex = Mutex()
         val KEY_ITEM_KEY = ActionParameters.Key<String>("item_key")
         val KEY_WEEK_ISO = ActionParameters.Key<String>("week_iso")
         val KEY_IS_MANUAL = ActionParameters.Key<Boolean>("is_manual")
         val KEY_MANUAL_ID = ActionParameters.Key<String>("manual_id")
+        val KEY_ITEM_NAME = ActionParameters.Key<String>("item_name")
+        val KEY_ITEM_AMOUNT = ActionParameters.Key<String>("item_amount")
     }
 }
 
@@ -279,7 +289,9 @@ private fun ShoppingWidgetItemRow(
         ToggleWidgetShoppingItemAction.KEY_ITEM_KEY to item.key,
         ToggleWidgetShoppingItemAction.KEY_WEEK_ISO to weekIso,
         ToggleWidgetShoppingItemAction.KEY_IS_MANUAL to item.isManual,
-        ToggleWidgetShoppingItemAction.KEY_MANUAL_ID to (item.manualItemId ?: "")
+        ToggleWidgetShoppingItemAction.KEY_MANUAL_ID to (item.manualItemId ?: ""),
+        ToggleWidgetShoppingItemAction.KEY_ITEM_NAME to item.name,
+        ToggleWidgetShoppingItemAction.KEY_ITEM_AMOUNT to item.amountSummary
     )
     Row(
         modifier = GlanceModifier

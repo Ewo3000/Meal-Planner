@@ -7,6 +7,7 @@ import com.mealplanner.app.domain.model.IngredientItem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -245,6 +246,7 @@ object RecipeJsonImporter {
     }
 
     private fun formatAmount(element: JsonElement?): String {
+        if (element == null || element is JsonNull) return ""
         val primitive = element as? JsonPrimitive ?: return ""
         if (primitive.isString) {
             return primitive.content.trim()
@@ -261,7 +263,7 @@ object RecipeJsonImporter {
                 doubleVal.toString()
             }
         }
-        return primitive.content.trim()
+        return primitive.contentOrNull?.trim().orEmpty()
     }
 
     private fun JsonObject.stringValue(key: String): String? =

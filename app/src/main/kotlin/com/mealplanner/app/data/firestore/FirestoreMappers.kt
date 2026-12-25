@@ -186,18 +186,34 @@ object FirestoreMappers {
         )
     }
 
+    fun mealSlotToFirestoreMap(slot: MealSlot): Map<String, Any?> = mapOf(
+        "dishId" to slot.dishId,
+        "isLeftover" to slot.isLeftover,
+        "updatedByUserId" to slot.updatedByUserId,
+        "updatedByInitials" to slot.updatedByInitials,
+        "updatedAt" to slot.updatedAt,
+        "portionMultiplier" to slot.portionMultiplier
+    )
+
+    fun dayPlanSlotPatchMap(
+        date: LocalDate,
+        slotType: MealSlotType,
+        mealSlot: MealSlot,
+        updatedAt: Long,
+        updatedBy: String
+    ): Map<String, Any?> = mapOf(
+        "date" to date.toString(),
+        "slots" to mapOf(slotType.name to mealSlot.dishId),
+        "slotMeta" to mapOf(slotType.name to mealSlotToFirestoreMap(mealSlot)),
+        "updatedAt" to updatedAt,
+        "updatedBy" to updatedBy
+    )
+
     fun dayPlanToFirestoreMap(dayPlan: DayPlan): Map<String, Any?> = mapOf(
         "date" to dayPlan.date.toString(),
         "slots" to dayPlan.slots.entries.associate { (type, slot) -> type.name to slot.dishId },
         "slotMeta" to dayPlan.slots.entries.associate { (type, slot) ->
-            type.name to mapOf(
-                "dishId" to slot.dishId,
-                "isLeftover" to slot.isLeftover,
-                "updatedByUserId" to slot.updatedByUserId,
-                "updatedByInitials" to slot.updatedByInitials,
-                "updatedAt" to slot.updatedAt,
-                "portionMultiplier" to slot.portionMultiplier
-            )
+            type.name to mealSlotToFirestoreMap(slot)
         },
         "updatedAt" to dayPlan.updatedAt,
         "updatedBy" to dayPlan.updatedBy
@@ -276,39 +292,83 @@ object FirestoreMappers {
         )
     }
 
+    fun pantryItemToFirestoreMap(item: PantryItem): Map<String, Any?> = mapOf(
+        "key" to item.key.trim(),
+        "name" to item.name.trim(),
+        "quantity" to item.quantity.coerceAtLeast(0.0),
+        "unit" to item.unit.trim(),
+        "isStaple" to item.isStaple
+    )
+
+    fun manualShoppingItemToFirestoreMap(item: ManualShoppingItem): Map<String, Any?> = mapOf(
+        "id" to item.id,
+        "name" to item.name.trim(),
+        "amount" to item.amount.trim(),
+        "isChecked" to item.isChecked,
+        "category" to item.category.name
+    )
+
+    fun hasLegacyManualItems(data: Map<String, Any?>?): Boolean =
+        data != null && data.containsKey("manualItems")
+
+    fun hasLegacyPantryItems(data: Map<String, Any?>?): Boolean =
+        data != null && data.containsKey("pantryItems")
+
+    fun parseLegacyManualItemsOnly(data: Map<String, Any?>?): List<ManualShoppingItem> {
+        val raw = data?.get("manualItems") as? List<*> ?: return emptyList()
+        return raw.mapNotNull { entry -> parseManualItemEntry(fallbackId = null, rawEntry = entry) }
+    }
+
+    fun parseManualItemsMapKeys(data: Map<String, Any?>?): Set<String> {
+        val raw = data?.get("manualItemsMap") as? Map<*, *> ?: return emptySet()
+        return raw.keys.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }.toSet()
+    }
+
+    fun parseLegacyPantryItemsOnly(data: Map<String, Any?>?): List<PantryItem> {
+        val raw = data?.get("pantryItems") as? List<*> ?: return emptyList()
+        return raw.mapNotNull { entry -> parsePantryItemEntry(fallbackKey = null, rawEntry = entry) }
+    }
+
+    fun parsePantryItemsMapKeys(data: Map<String, Any?>?): Set<String> {
+        val raw = data?.get("pantryItemsMap") as? Map<*, *> ?: return emptySet()
+        return raw.keys.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }.toSet()
+    }
+
     fun shoppingStateToFirestoreMap(
         state: ShoppingStateData,
         updatedAt: Long,
         updatedBy: String
-    ): Map<String, Any?> = mapOf(
-        "checkedKeys" to state.checkedKeys.sorted(),
-        "checkedKeysByWeek" to state.checkedKeysByWeek.entries.associate { (week, keys) ->
-            week to keys.sorted()
-        },
-        "pantryKeys" to state.pantryKeys.sorted(),
-        "pantryItems" to state.pantryItems.map { item ->
-            mapOf(
-                "key" to item.key.trim(),
-                "name" to item.name.trim(),
-                "quantity" to item.quantity.coerceAtLeast(0.0),
-                "unit" to item.unit.trim(),
-                "isStaple" to item.isStaple
-            )
-        },
-        "consumedMealSlots" to state.consumedMealSlots.sorted(),
-        "manualItems" to state.manualItems.map { item ->
-            mapOf(
-                "id" to item.id,
-                "name" to item.name.trim(),
-                "amount" to item.amount.trim(),
-                "isChecked" to item.isChecked,
-                "category" to item.category.name
-            )
-        },
-        "recentManualExtras" to state.recentManualExtras.distinct().take(12),
-        "updatedAt" to updatedAt,
-        "updatedBy" to updatedBy
-    )
+    ): Map<String, Any?> {
+        val pantryMap = LinkedHashMap<String, Map<String, Any?>>()
+        for (item in state.pantryItems) {
+            val mapKey = IngredientNameNormalizer.canonicalKey(item.key)
+                .ifBlank { IngredientNameNormalizer.canonicalKey(item.name) }
+                .ifBlank { item.key.trim().lowercase(Locale.GERMAN) }
+            if (mapKey.isNotBlank()) {
+                pantryMap[mapKey] = pantryItemToFirestoreMap(item.copy(key = mapKey))
+            }
+        }
+        val manualMap = LinkedHashMap<String, Map<String, Any?>>()
+        for (item in state.manualItems) {
+            val id = item.id.trim()
+            if (id.isNotEmpty()) {
+                manualMap[id] = manualShoppingItemToFirestoreMap(item.copy(id = id))
+            }
+        }
+        return mapOf(
+            "checkedKeys" to state.checkedKeys.sorted(),
+            "checkedKeysByWeek" to state.checkedKeysByWeek.entries.associate { (week, keys) ->
+                week to keys.sorted()
+            },
+            "pantryKeys" to state.pantryKeys.sorted(),
+            "pantryItemsMap" to pantryMap,
+            "consumedMealSlots" to state.consumedMealSlots.sorted(),
+            "manualItemsMap" to manualMap,
+            "recentManualExtras" to state.recentManualExtras.distinct().take(12),
+            "updatedAt" to updatedAt,
+            "updatedBy" to updatedBy
+        )
+    }
 
     fun shoppingStateFromFirestoreMap(data: Map<String, Any?>?): ShoppingStateData {
         if (data == null) return ShoppingStateData()
@@ -338,58 +398,34 @@ object FirestoreMappers {
             ?.toSet()
             ?: emptySet()
 
-        val pantryItems = (data["pantryItems"] as? List<*>)
-            ?.mapNotNull { entry ->
-                val map = entry as? Map<*, *> ?: return@mapNotNull null
-                val rawKey = (map["key"] as? String)?.trim().orEmpty()
-                val rawName = (map["name"] as? String)?.trim().orEmpty()
-                if (rawKey.isEmpty() && rawName.isEmpty()) return@mapNotNull null
-                val canonicalKey = IngredientNameNormalizer.canonicalKey(rawKey.ifEmpty { rawName })
-                    .ifBlank { rawKey.ifEmpty { rawName }.lowercase(Locale.GERMAN) }
-                val displayName = rawName.ifEmpty {
-                    rawKey.replaceFirstChar { ch ->
-                        if (ch.isLowerCase()) ch.titlecase(Locale.GERMAN) else ch.toString()
-                    }
-                }
-                val quantity = ((map["quantity"] as? Number)?.toDouble() ?: 1.0).coerceAtLeast(0.0)
-                val unit = (map["unit"] as? String)?.trim().orEmpty()
-                val isStaple = (map["isStaple"] as? Boolean) ?: false
-                PantryItem(
-                    key = canonicalKey,
-                    name = displayName,
-                    quantity = quantity,
-                    unit = unit,
-                    isStaple = isStaple
-                )
-            }
-            ?: emptyList()
+        val pantryByKey = LinkedHashMap<String, PantryItem>()
+        (data["pantryItems"] as? List<*>)?.forEach { entry ->
+            val parsed = parsePantryItemEntry(fallbackKey = null, rawEntry = entry) ?: return@forEach
+            pantryByKey[parsed.key] = parsed
+        }
+        (data["pantryItemsMap"] as? Map<*, *>)?.forEach { (rawMapKey, rawEntry) ->
+            val fallbackKey = (rawMapKey as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            val parsed = parsePantryItemEntry(fallbackKey = fallbackKey, rawEntry = rawEntry) ?: return@forEach
+            pantryByKey[parsed.key] = parsed
+        }
+        val pantryItems = pantryByKey.values.toList()
 
         val consumedMealSlots = (data["consumedMealSlots"] as? List<*>)
             ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
             ?.toSet()
             ?: emptySet()
 
-        val manualItems = (data["manualItems"] as? List<*>)
-            ?.mapNotNull { entry ->
-                val map = entry as? Map<*, *> ?: return@mapNotNull null
-                val id = (map["id"] as? String)?.trim().orEmpty()
-                val name = (map["name"] as? String)?.trim().orEmpty()
-                if (id.isEmpty() || name.isEmpty()) return@mapNotNull null
-                val rawCat = (map["category"] as? String)?.takeIf { it.isNotBlank() }
-                val category = if (rawCat != null) {
-                    IngredientCategory.fromKey(rawCat)
-                } else {
-                    IngredientCategoryMapper.detectCategory(name)
-                }
-                ManualShoppingItem(
-                    id = id,
-                    name = name,
-                    amount = (map["amount"] as? String)?.trim().orEmpty(),
-                    isChecked = (map["isChecked"] as? Boolean) ?: false,
-                    category = category
-                )
-            }
-            ?: emptyList()
+        val manualById = LinkedHashMap<String, ManualShoppingItem>()
+        (data["manualItems"] as? List<*>)?.forEach { entry ->
+            val parsed = parseManualItemEntry(fallbackId = null, rawEntry = entry) ?: return@forEach
+            manualById[parsed.id] = parsed
+        }
+        (data["manualItemsMap"] as? Map<*, *>)?.forEach { (rawMapId, rawEntry) ->
+            val fallbackId = (rawMapId as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            val parsed = parseManualItemEntry(fallbackId = fallbackId, rawEntry = rawEntry) ?: return@forEach
+            manualById[parsed.id] = parsed
+        }
+        val manualItems = manualById.values.toList()
 
         val recentManualExtras = (data["recentManualExtras"] as? List<*>)
             ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
@@ -405,6 +441,50 @@ object FirestoreMappers {
             consumedMealSlots = consumedMealSlots,
             manualItems = manualItems,
             recentManualExtras = recentManualExtras
+        )
+    }
+
+    private fun parsePantryItemEntry(fallbackKey: String?, rawEntry: Any?): PantryItem? {
+        val map = rawEntry as? Map<*, *> ?: return null
+        val rawKey = (map["key"] as? String)?.trim().orEmpty().ifEmpty { fallbackKey.orEmpty() }
+        val rawName = (map["name"] as? String)?.trim().orEmpty()
+        if (rawKey.isEmpty() && rawName.isEmpty()) return null
+        val canonicalKey = IngredientNameNormalizer.canonicalKey(rawKey.ifEmpty { rawName })
+            .ifBlank { rawKey.ifEmpty { rawName }.lowercase(Locale.GERMAN) }
+        val displayName = rawName.ifEmpty {
+            rawKey.replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(Locale.GERMAN) else ch.toString()
+            }
+        }
+        val quantity = ((map["quantity"] as? Number)?.toDouble() ?: 1.0).coerceAtLeast(0.0)
+        val unit = (map["unit"] as? String)?.trim().orEmpty()
+        val isStaple = (map["isStaple"] as? Boolean) ?: false
+        return PantryItem(
+            key = canonicalKey,
+            name = displayName,
+            quantity = quantity,
+            unit = unit,
+            isStaple = isStaple
+        )
+    }
+
+    private fun parseManualItemEntry(fallbackId: String?, rawEntry: Any?): ManualShoppingItem? {
+        val map = rawEntry as? Map<*, *> ?: return null
+        val id = (map["id"] as? String)?.trim().orEmpty().ifEmpty { fallbackId.orEmpty() }
+        val name = (map["name"] as? String)?.trim().orEmpty()
+        if (id.isEmpty() || name.isEmpty()) return null
+        val rawCat = (map["category"] as? String)?.takeIf { it.isNotBlank() }
+        val category = if (rawCat != null) {
+            IngredientCategory.fromKey(rawCat)
+        } else {
+            IngredientCategoryMapper.detectCategory(name)
+        }
+        return ManualShoppingItem(
+            id = id,
+            name = name,
+            amount = (map["amount"] as? String)?.trim().orEmpty(),
+            isChecked = (map["isChecked"] as? Boolean) ?: false,
+            category = category
         )
     }
 

@@ -77,13 +77,6 @@ object IngredientNameNormalizer {
         "mittelgross", "mittelgrosse", "mittelgrosser", "mittelgrosses",
         "dick", "dicke", "dicker", "dickes",
         "dünn", "dünne", "dünner", "dünnes",
-        "rot", "rote", "roter", "rotes", "rotem", "roten",
-        "grün", "grüne", "grüner", "grünes", "grünem", "grünen",
-        "gelb", "gelbe", "gelber", "gelbes", "gelbem", "gelben",
-        "weiß", "weiße", "weißer", "weißes", "weißem", "weißen",
-        "weiss", "weisse", "weisser", "weisses",
-        "braun", "braune", "brauner", "braunes",
-        "schwarz", "schwarze", "schwarzer", "schwarzes",
         "bio",
         "reif", "reife", "reifer", "reifes",
         "gehackt", "gehackte", "gehackter", "gehacktes",
@@ -155,11 +148,6 @@ object IngredientNameNormalizer {
             if (pStem.length < 4) return false
 
             if (ingTokens.any { it == pTok || stemToken(it) == pStem }) {
-                return true
-            }
-
-            val lastStem = stemToken(ingTokens.last())
-            if (lastStem.endsWith(pStem) && lastStem.length >= pStem.length + 3) {
                 return true
             }
         }

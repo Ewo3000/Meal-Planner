@@ -177,6 +177,19 @@ fun ShoppingScreen(
     val animatorsEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
     var pendingCheckKeys by remember { mutableStateOf(emptySet<String>()) }
 
+    LaunchedEffect(state.allItems) {
+        if (pendingCheckKeys.isNotEmpty()) {
+            val checkedKeysNow = state.allItems.asSequence()
+                .filter { it.isChecked }
+                .map { it.key }
+                .toSet()
+            val remaining = pendingCheckKeys - checkedKeysNow
+            if (remaining.size != pendingCheckKeys.size) {
+                pendingCheckKeys = remaining
+            }
+        }
+    }
+
     val handleToggleChecked: (AggregatedShoppingItem) -> Unit = { item ->
         if (!item.isChecked) {
             if (item.key !in pendingCheckKeys) {
@@ -185,8 +198,9 @@ fun ShoppingScreen(
                     pendingCheckKeys = pendingCheckKeys + item.key
                     scope.launch {
                         delay(230L)
-                        pendingCheckKeys = pendingCheckKeys - item.key
                         onToggleItemChecked(item)
+                        delay(400L)
+                        pendingCheckKeys = pendingCheckKeys - item.key
                     }
                 } else {
                     onToggleItemChecked(item)

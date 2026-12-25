@@ -143,4 +143,28 @@ class RecipeJsonImporterTest {
         assertNull(RecipeJsonImporter.parse("""{"format":"other_v2","title":"Test"}"""))
         assertNull(RecipeJsonImporter.parse("""{"format":"mealplanner_recipe_v1","title":"   "}"""))
     }
+
+    @Test
+    fun `treats json null amount and unit as empty strings rather than literal null`() {
+        val raw = """
+            {
+              "format": "mealplanner_recipe_v1",
+              "title": "Ofengemüse",
+              "ingredients": [
+                { "name": "Salz & Pfeffer", "amount": null, "unit": null, "isBasic": true },
+                { "name": "Olivenöl", "amount": null, "unit": "EL", "isBasic": true }
+              ]
+            }
+        """.trimIndent()
+
+        val result = RecipeJsonImporter.parse(raw)
+        assertNotNull(result)
+        requireNotNull(result)
+
+        assertEquals(2, result.ingredients.size)
+        assertEquals("", result.ingredients[0].amount)
+        assertEquals("", result.ingredients[0].unit)
+        assertEquals("", result.ingredients[1].amount)
+        assertEquals("EL", result.ingredients[1].unit)
+    }
 }

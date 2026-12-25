@@ -1,7 +1,6 @@
 package com.mealplanner.app.widget
 
 import android.content.Context
-import android.graphics.BitmapFactory
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -66,7 +65,7 @@ class MealPlannerWidget : GlanceAppWidget() {
     override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val cache = LocalMealCache(context.applicationContext)
+        val cache = LocalMealCache.from(context)
         val initialSnapshot = runCatching { cache.widgetSnapshotFlow.first() }
             .getOrDefault(WidgetCacheSnapshotDto())
 
@@ -86,7 +85,8 @@ class MealPlannerWidget : GlanceAppWidget() {
                 MealPlannerWidgetContent(
                     targetDate = targetDate,
                     dayOffset = effectiveOffset,
-                    dayPlan = dayPlan
+                    dayPlan = dayPlan,
+                    snapshotUpdatedAt = snapshot.updatedAt
                 )
             }
         }
@@ -134,7 +134,8 @@ class StepDayAction : ActionCallback {
 private fun MealPlannerWidgetContent(
     targetDate: LocalDate,
     dayOffset: Int,
-    dayPlan: WidgetDayPlanDto?
+    dayPlan: WidgetDayPlanDto?,
+    snapshotUpdatedAt: Long
 ) {
     val size = LocalSize.current
     val isWeekend = targetDate.isWeekend()
@@ -258,9 +259,11 @@ private fun MealPlannerWidgetContent(
                     EmptyPlanCard(modifier = GlanceModifier.fillMaxSize())
                 } else {
                     val context = LocalContext.current
-                    val thumbBitmap = remember(dayPlan.dinnerDishId) {
-                        LocalMealCache.widgetThumbFile(context, dayPlan.dinnerDishId)?.let { file ->
-                            runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+                    val thumbFile = LocalMealCache.widgetThumbFile(context, dayPlan.dinnerDishId)
+                    val thumbLastModified = thumbFile?.lastModified() ?: 0L
+                    val thumbBitmap = remember(dayPlan.dinnerDishId, snapshotUpdatedAt, thumbLastModified) {
+                        thumbFile?.let { file ->
+                            LocalMealCache.decodeWidgetThumbnailSafely(file)
                         }
                     }
 

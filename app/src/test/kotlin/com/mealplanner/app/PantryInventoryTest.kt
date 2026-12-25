@@ -28,6 +28,7 @@ class PantryInventoryTest {
             ingredients = listOf(
                 IngredientItem("Salz", "1", "Prise", isBasic = true),
                 IngredientItem("Kidneybohnen", "400", "g"),
+                IngredientItem("Kichererbsen", "1", "Dose"),
                 IngredientItem("Reis", "500", "g"),
                 IngredientItem("Kokosmilch", "200", "ml"),
                 IngredientItem("Mais", "2", "Dose")
@@ -39,6 +40,7 @@ class PantryInventoryTest {
         val pantryItems = listOf(
             PantryItem(key = "salz", name = "Salz", quantity = 1.0, unit = "", isStaple = true),
             PantryItem(key = "kidneybohnen", name = "Kidneybohnen", quantity = 1.0, unit = "Dose", isStaple = false),
+            PantryItem(key = "kichererbsen", name = "Kichererbsen", quantity = 1.0, unit = "Dose", isStaple = false),
             PantryItem(key = "reis", name = "Reis", quantity = 1.0, unit = "kg", isStaple = false),
             PantryItem(key = "kokosmilch", name = "Kokosmilch", quantity = 0.5, unit = "l", isStaple = false),
             PantryItem(key = "mais", name = "Mais", quantity = 1.0, unit = "Dose", isStaple = false)
@@ -55,7 +57,8 @@ class PantryInventoryTest {
         )
 
         assertTrue(result.first { it.key == "salz" }.isAtHome)
-        assertTrue(result.first { it.key == "kidneybohnen" }.isAtHome)
+        assertFalse(result.first { it.key == "kidneybohnen" }.isAtHome)
+        assertTrue(result.first { it.key == "kichererbsen" }.isAtHome)
         assertTrue(result.first { it.key == "reis" }.isAtHome)
         assertTrue(result.first { it.key == "kokosmilch" }.isAtHome)
         assertFalse(result.first { it.key == "mais" }.isAtHome)
@@ -186,7 +189,7 @@ class PantryInventoryTest {
 
         assertTrue(result.first { it.name.contains("Kartoffeln", ignoreCase = true) }.isAtHome)
         assertTrue(result.first { it.name.contains("Zwiebeln", ignoreCase = true) }.isAtHome)
-        assertTrue(result.first { it.name.contains("Silberzwiebeln", ignoreCase = true) }.isAtHome)
+        assertFalse(result.first { it.name.contains("Silberzwiebeln", ignoreCase = true) }.isAtHome)
         assertTrue(result.first { it.name.contains("Chilischoten", ignoreCase = true) }.isAtHome)
         assertFalse(result.first { it.name.contains("Reismilch", ignoreCase = true) }.isAtHome)
         assertFalse(result.first { it.name.contains("Tomatenmark", ignoreCase = true) }.isAtHome)

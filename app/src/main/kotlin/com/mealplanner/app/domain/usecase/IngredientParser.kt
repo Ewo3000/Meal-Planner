@@ -21,6 +21,18 @@ object IngredientParser {
         """^(\d+(?:[.,/]\d+)?)(g|kg|ml|l)\s+(.+)$""",
         RegexOption.IGNORE_CASE
     )
+    private val unicodeFractionValues: Map<Char, Double> = mapOf(
+        '½' to 0.5,
+        '¼' to 0.25,
+        '¾' to 0.75,
+        '⅓' to (1.0 / 3.0),
+        '⅔' to (2.0 / 3.0),
+        '⅛' to 0.125,
+        '⅜' to 0.375,
+        '⅝' to 0.625,
+        '⅞' to 0.875
+    )
+    private val leadingUnicodeFractionRegex = Regex("""^(\d+)?\s*([½¼¾⅓⅔⅛⅜⅝⅞])(?=\s|$|\p{L})""")
     private val vagueAmountRegex = Regex(
         """^(etwas|wenig|ein\s+wenig|n\.\s*b\.|nach\s+bedarf)\s+(.+)$""",
         RegexOption.IGNORE_CASE
@@ -157,7 +169,8 @@ object IngredientParser {
         }
     }
 
-    private fun parseSingleEntry(entry: String, isBasic: Boolean): IngredientItem {
+    private fun parseSingleEntry(rawEntry: String, isBasic: Boolean): IngredientItem {
+        val entry = normalizeLeadingUnicodeFractions(rawEntry)
         val attachedMatch = attachedUnitRegex.matchEntire(entry)
         if (attachedMatch != null) {
             val amount = attachedMatch.groupValues[1].trim()
@@ -211,6 +224,22 @@ object IngredientParser {
             isBasic = isBasic,
             category = IngredientCategoryMapper.detectCategory(cleanedName)
         )
+    }
+
+    private fun normalizeLeadingUnicodeFractions(entry: String): String {
+        val match = leadingUnicodeFractionRegex.find(entry) ?: return entry
+        val whole = match.groupValues[1].toDoubleOrNull() ?: 0.0
+        val fractionChar = match.groupValues[2].firstOrNull() ?: return entry
+        val fractionVal = unicodeFractionValues[fractionChar] ?: return entry
+        val total = whole + fractionVal
+        val decimals = when (fractionChar) {
+            '⅛', '⅜', '⅝', '⅞' -> 3
+            else -> 2
+        }
+        val formatted = String.format(Locale.GERMAN, "%.${decimals}f", total)
+            .trimEnd('0')
+            .trimEnd(',')
+        return formatted + entry.substring(match.range.last + 1)
     }
 
     private fun cleanRawEntry(raw: String): String {

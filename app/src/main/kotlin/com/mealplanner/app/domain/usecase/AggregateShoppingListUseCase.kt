@@ -12,6 +12,7 @@ import com.mealplanner.app.domain.model.slotsForDay
 import java.text.Collator
 import java.time.LocalDate
 import java.util.Locale
+import kotlin.math.abs
 
 class AggregateShoppingListUseCase {
 
@@ -207,15 +208,22 @@ class AggregateShoppingListUseCase {
                         if (displayUnit.isNotEmpty()) "$formatted $displayUnit" else formatted
                     } else {
                         group.map { occ ->
-                            val rawQty = listOf(occ.item.amount.trim(), occ.item.unit.trim())
-                                .filter { it.isNotEmpty() }
-                                .joinToString(" ")
-                            if (occ.multiplier != 1.0 && rawQty.isNotEmpty()) {
-                                "$rawQty (${IngredientAmountUtils.formatNumber(occ.multiplier)}×)"
+                            val parsed = IngredientAmountUtils.parseNumber(occ.item.amount)
+                            if (parsed != null) {
+                                val scaled = IngredientAmountUtils.formatNumber(parsed * occ.multiplier)
+                                val unit = occ.item.unit.trim()
+                                if (unit.isNotEmpty()) "$scaled $unit" else scaled
                             } else {
-                                rawQty
+                                val rawQty = listOf(occ.item.amount.trim(), occ.item.unit.trim())
+                                    .filter { it.isNotEmpty() }
+                                    .joinToString(" ")
+                                if (abs(occ.multiplier - 1.0) > 1e-6 && rawQty.isNotEmpty()) {
+                                    "$rawQty (${IngredientAmountUtils.formatNumber(occ.multiplier)}×)"
+                                } else {
+                                    rawQty
+                                }
                             }
-                        }.distinct().joinToString(" + ")
+                        }.joinToString(" + ")
                     }
                 }
             }
@@ -242,11 +250,25 @@ class AggregateShoppingListUseCase {
                 "${IngredientAmountUtils.formatNumber(totalBase)} $smallUnit"
             }
         }
-        return group.map { occ ->
-            listOf(occ.item.amount.trim(), occ.item.unit.trim())
-                .filter { it.isNotEmpty() }
-                .joinToString(" ")
-        }.distinct().joinToString(" + ")
+        return group.mapIndexed { index, occ ->
+            val scaledBase = parsedBaseValues[index]
+            if (scaledBase != null) {
+                if (scaledBase >= 1000.0) {
+                    "${IngredientAmountUtils.formatNumber(scaledBase / 1000.0)} $largeUnit"
+                } else {
+                    "${IngredientAmountUtils.formatNumber(scaledBase)} $smallUnit"
+                }
+            } else {
+                val rawQty = listOf(occ.item.amount.trim(), occ.item.unit.trim())
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ")
+                if (abs(occ.multiplier - 1.0) > 1e-6 && rawQty.isNotEmpty()) {
+                    "$rawQty (${IngredientAmountUtils.formatNumber(occ.multiplier)}×)"
+                } else {
+                    rawQty
+                }
+            }
+        }.joinToString(" + ")
     }
 
     private fun canonicalUnitKey(rawUnit: String): String =
@@ -264,10 +286,16 @@ class AggregateShoppingListUseCase {
         if (pantry.quantity <= 0.0) return false
         if (occurrences.isEmpty()) return true
 
-        val nonBlank = occurrences.filter { it.item.amount.isNotBlank() || it.item.unit.isNotBlank() }
-        if (nonBlank.isEmpty()) return pantry.quantity > 0.0
-
         val pantryUnitNorm = PantryQuantityUtils.normalizeUnit(pantry.unit)
+        val nonBlank = occurrences.filter { it.item.amount.isNotBlank() || it.item.unit.isNotBlank() }
+        if (nonBlank.isEmpty()) {
+            return if (PantryQuantityUtils.isCountableUnit(pantryUnitNorm)) {
+                val requiredPortions = occurrences.sumOf { it.multiplier }
+                pantry.quantity + 1e-6 >= requiredPortions
+            } else {
+                pantry.quantity > 0.0
+            }
+        }
 
         if (PantryQuantityUtils.isWeightUnit(pantryUnitNorm)) {
             val pantryGrams = pantry.quantity * PantryQuantityUtils.weightFactorToGrams(pantryUnitNorm)
@@ -302,11 +330,6 @@ class AggregateShoppingListUseCase {
                 num * occ.multiplier
             }
             return pantry.quantity + 1e-6 >= requiredQty
-        }
-
-        if (PantryQuantityUtils.isCountableUnit(pantryUnitNorm)) {
-            val requiredPortions = occurrences.sumOf { it.multiplier }
-            return pantry.quantity + 1e-6 >= requiredPortions
         }
 
         return false
