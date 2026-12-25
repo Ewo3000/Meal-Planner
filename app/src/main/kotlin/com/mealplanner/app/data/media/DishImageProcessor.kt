@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -26,17 +27,93 @@ object DishImageProcessor {
     private val PRIMARY_QUALITIES = intArrayOf(85, 75, 65)
     private val EMERGENCY_QUALITIES = intArrayOf(55, 45, 35)
     private const val CAMERA_DIR_NAME = "camera"
+    private const val CAMERA_FILE_PREFIX = "dish_"
+    private const val DRAFT_FILE_PREFIX = "draft_"
+    const val DEFAULT_CAMERA_CLEANUP_MAX_AGE_MILLIS = 60L * 60L * 1_000L
 
     private val decodeCache = LruCache<String, ImageBitmap>(48)
 
     fun createTempCameraUri(context: Context): Uri {
         val cameraDir = File(context.cacheDir, CAMERA_DIR_NAME).apply { mkdirs() }
-        val photoFile = File(cameraDir, "dish_${System.currentTimeMillis()}.jpg")
+        val photoFile = File(cameraDir, "${CAMERA_FILE_PREFIX}${System.currentTimeMillis()}.jpg")
         return FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
             photoFile
         )
+    }
+
+    fun deleteTempCameraUri(context: Context, uri: Uri?) {
+        val fileName = uri?.lastPathSegment
+            ?.takeIf { it.startsWith(CAMERA_FILE_PREFIX) && !it.contains('/') && !it.contains("..") }
+            ?: return
+        runCatching {
+            val file = File(File(context.cacheDir, CAMERA_DIR_NAME), fileName)
+            if (file.exists()) file.delete()
+        }
+    }
+
+    suspend fun saveDraftBase64(
+        context: Context,
+        base64: String,
+        existingPath: String? = null
+    ): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val cameraDir = File(context.cacheDir, CAMERA_DIR_NAME).apply { mkdirs() }
+            val existingFile = existingPath
+                ?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+                ?.takeIf { it.parentFile?.absolutePath == cameraDir.absolutePath && it.name.startsWith(DRAFT_FILE_PREFIX) }
+            val target = existingFile ?: File(cameraDir, "${DRAFT_FILE_PREFIX}${UUID.randomUUID()}.b64")
+            target.writeText(base64, Charsets.UTF_8)
+            target.absolutePath
+        }.getOrNull()
+    }
+
+    suspend fun readDraftBase64(path: String?): String? = withContext(Dispatchers.IO) {
+        if (path.isNullOrBlank()) return@withContext null
+        runCatching {
+            val file = File(path)
+            if (file.exists() && file.length() > 0L) file.readText(Charsets.UTF_8) else null
+        }.getOrNull()
+    }
+
+    fun deleteDraftImageFile(path: String?) {
+        if (path.isNullOrBlank()) return
+        runCatching {
+            val file = File(path)
+            if (file.exists() && file.name.startsWith(DRAFT_FILE_PREFIX)) {
+                file.delete()
+            }
+        }
+    }
+
+    fun cleanupOldCameraFiles(
+        context: Context,
+        maxAgeMillis: Long = DEFAULT_CAMERA_CLEANUP_MAX_AGE_MILLIS,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int = cleanupOldCameraFilesInDir(
+        cameraDir = File(context.cacheDir, CAMERA_DIR_NAME),
+        maxAgeMillis = maxAgeMillis,
+        nowMillis = nowMillis
+    )
+
+    internal fun cleanupOldCameraFilesInDir(
+        cameraDir: File,
+        maxAgeMillis: Long = DEFAULT_CAMERA_CLEANUP_MAX_AGE_MILLIS,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int {
+        if (!cameraDir.exists() || !cameraDir.isDirectory) return 0
+        val cutoff = nowMillis - maxAgeMillis
+        var deleted = 0
+        cameraDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.lastModified() < cutoff) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deleted++
+                }
+            }
+        }
+        return deleted
     }
 
     suspend fun compressUriToWebpBase64(context: Context, uri: Uri): String? =

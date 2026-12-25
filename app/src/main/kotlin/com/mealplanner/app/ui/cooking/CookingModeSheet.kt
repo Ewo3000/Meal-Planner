@@ -70,7 +70,12 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,14 +97,37 @@ import com.mealplanner.app.ui.common.DishMetaBadgesRow
 import com.mealplanner.app.ui.common.DishThumbnail
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import kotlin.math.abs
 
+@Serializable
 internal data class ActiveCookingTimer(
     val id: Long,
     val label: String,
     val totalSeconds: Int,
     val remainingSeconds: Int,
-    val isRunning: Boolean
+    val isRunning: Boolean,
+    val endEpochMillis: Long? = null
+)
+
+private val cookingTimerJson = Json { ignoreUnknownKeys = true }
+
+private val ActiveCookingTimersSaver: Saver<List<ActiveCookingTimer>, String> = Saver(
+    save = { list ->
+        cookingTimerJson.encodeToString(ListSerializer(ActiveCookingTimer.serializer()), list)
+    },
+    restore = { raw ->
+        runCatching {
+            cookingTimerJson.decodeFromString(ListSerializer(ActiveCookingTimer.serializer()), raw)
+        }.getOrDefault(emptyList())
+    }
+)
+
+private val IntSetSaver: Saver<Set<Int>, ArrayList<Int>> = Saver(
+    save = { ArrayList(it) },
+    restore = { it.toSet() }
 )
 
 private val durationMinutesRegex = Regex("""(\d+)\s*(?:minuten|minute|min\.?)""", RegexOption.IGNORE_CASE)
@@ -137,15 +165,89 @@ internal fun parseInstructionSteps(raw: String): List<String> {
     }
 }
 
-internal fun tickActiveTimers(timers: List<ActiveCookingTimer>): Pair<List<ActiveCookingTimer>, Boolean> {
+internal fun computeTimerRemainingSeconds(
+    endEpochMillis: Long?,
+    pausedRemainingSeconds: Int,
+    isRunning: Boolean,
+    nowMillis: Long
+): Int {
+    if (!isRunning) return pausedRemainingSeconds.coerceAtLeast(0)
+    if (endEpochMillis == null) return pausedRemainingSeconds.coerceAtLeast(0)
+    val diffMillis = endEpochMillis - nowMillis
+    if (diffMillis <= 0L) return 0
+    return ((diffMillis + 999L) / 1_000L).toInt()
+}
+
+internal fun createRunningCookingTimer(
+    id: Long,
+    label: String,
+    totalSeconds: Int,
+    nowMillis: Long
+): ActiveCookingTimer {
+    val safeSeconds = totalSeconds.coerceAtLeast(0)
+    return ActiveCookingTimer(
+        id = id,
+        label = label,
+        totalSeconds = safeSeconds,
+        remainingSeconds = safeSeconds,
+        isRunning = safeSeconds > 0,
+        endEpochMillis = if (safeSeconds > 0) nowMillis + safeSeconds * 1_000L else null
+    )
+}
+
+internal fun toggleCookingTimerRunning(
+    timer: ActiveCookingTimer,
+    nowMillis: Long
+): ActiveCookingTimer {
+    if (timer.isRunning) {
+        val currentRemaining = computeTimerRemainingSeconds(
+            endEpochMillis = timer.endEpochMillis,
+            pausedRemainingSeconds = timer.remainingSeconds,
+            isRunning = true,
+            nowMillis = nowMillis
+        )
+        return timer.copy(
+            remainingSeconds = currentRemaining,
+            isRunning = false,
+            endEpochMillis = null
+        )
+    }
+    if (timer.remainingSeconds <= 0) return timer
+    return timer.copy(
+        isRunning = true,
+        endEpochMillis = nowMillis + timer.remainingSeconds * 1_000L
+    )
+}
+
+internal fun resetCookingTimer(timer: ActiveCookingTimer): ActiveCookingTimer =
+    timer.copy(
+        remainingSeconds = timer.totalSeconds,
+        isRunning = false,
+        endEpochMillis = null
+    )
+
+internal fun reconcileActiveTimers(
+    timers: List<ActiveCookingTimer>,
+    nowMillis: Long
+): Pair<List<ActiveCookingTimer>, Boolean> {
     var anyFinishedNow = false
     val updated = timers.map { timer ->
         if (timer.isRunning && timer.remainingSeconds > 0) {
-            val nextRemaining = (timer.remainingSeconds - 1).coerceAtLeast(0)
+            val nextRemaining = if (timer.endEpochMillis != null) {
+                computeTimerRemainingSeconds(
+                    endEpochMillis = timer.endEpochMillis,
+                    pausedRemainingSeconds = timer.remainingSeconds,
+                    isRunning = true,
+                    nowMillis = nowMillis
+                )
+            } else {
+                (timer.remainingSeconds - 1).coerceAtLeast(0)
+            }
             if (nextRemaining == 0) anyFinishedNow = true
             timer.copy(
                 remainingSeconds = nextRemaining,
-                isRunning = nextRemaining > 0
+                isRunning = nextRemaining > 0,
+                endEpochMillis = if (nextRemaining > 0) timer.endEpochMillis else null
             )
         } else {
             timer
@@ -153,6 +255,11 @@ internal fun tickActiveTimers(timers: List<ActiveCookingTimer>): Pair<List<Activ
     }
     return updated to anyFinishedNow
 }
+
+internal fun tickActiveTimers(
+    timers: List<ActiveCookingTimer>,
+    nowMillis: Long = System.currentTimeMillis()
+): Pair<List<ActiveCookingTimer>, Boolean> = reconcileActiveTimers(timers, nowMillis)
 
 val LocalOnCookingSessionCompleted = staticCompositionLocalOf<() -> Unit> { {} }
 
@@ -178,13 +285,17 @@ fun CookingModeDialog(
         }
     }
 
-    var portionMultiplier by remember(dish.id, initialPortionMultiplier) {
+    var portionMultiplier by rememberSaveable(dish.id, initialPortionMultiplier) {
         mutableStateOf(initialPortionMultiplier.takeIf { it > 0.0 } ?: 1.0)
     }
-    var checkedIngredientIndices by remember(dish.id) { mutableStateOf(setOf<Int>()) }
-    var completedStepIndices by remember(dish.id) { mutableStateOf(setOf<Int>()) }
-    var isFocusMode by remember(dish.id) { mutableStateOf(false) }
-    var activeStepIndex by remember(dish.id) { mutableIntStateOf(0) }
+    var checkedIngredientIndices by rememberSaveable(dish.id, stateSaver = IntSetSaver) {
+        mutableStateOf(setOf<Int>())
+    }
+    var completedStepIndices by rememberSaveable(dish.id, stateSaver = IntSetSaver) {
+        mutableStateOf(setOf<Int>())
+    }
+    var isFocusMode by rememberSaveable(dish.id) { mutableStateOf(false) }
+    var activeStepIndex by rememberSaveable(dish.id) { mutableIntStateOf(0) }
     var showIngredientsSheet by remember(dish.id) { mutableStateOf(false) }
 
     val timerCandidates = remember(dish.id, dish.instructions, dish.prepTimeMinutes) {
@@ -194,33 +305,63 @@ fun CookingModeDialog(
         parseInstructionSteps(dish.instructions)
     }
 
-    // Parallel in-app countdown timers
-    var activeTimers by remember(dish.id) { mutableStateOf<List<ActiveCookingTimer>>(emptyList()) }
-    var nextTimerId by remember(dish.id) { mutableLongStateOf(1L) }
+    // Parallel wall-clock countdown timers surviving background freeze & Process Death
+    var activeTimers by rememberSaveable(dish.id, stateSaver = ActiveCookingTimersSaver) {
+        mutableStateOf<List<ActiveCookingTimer>>(emptyList())
+    }
+    var nextTimerId by rememberSaveable(dish.id) { mutableLongStateOf(1L) }
+
+    fun notifyTimerFinished() {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        scope.launch {
+            val tone = runCatching {
+                ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
+            }.getOrNull()
+            if (tone != null) {
+                try {
+                    runCatching { tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 450) }
+                    delay(500)
+                } finally {
+                    runCatching { tone.release() }
+                }
+            }
+        }
+    }
+
+    fun syncTimersWithClock(nowMillis: Long = System.currentTimeMillis()) {
+        if (activeTimers.none { it.isRunning && it.remainingSeconds > 0 }) return
+        val (updated, anyFinishedNow) = reconcileActiveTimers(activeTimers, nowMillis)
+        if (updated != activeTimers) {
+            activeTimers = updated
+        }
+        if (anyFinishedNow) {
+            notifyTimerFinished()
+        }
+    }
+
+    // Immediately reconcile timers on restore (Process Death / rotation) and on ON_RESUME after background
+    LaunchedEffect(dish.id) {
+        syncTimersWithClock()
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                syncTimersWithClock()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val hasRunningTimer = activeTimers.any { it.isRunning && it.remainingSeconds > 0 }
     LaunchedEffect(hasRunningTimer) {
         while (hasRunningTimer) {
-            delay(1_000)
-            val (updated, anyFinishedNow) = tickActiveTimers(activeTimers)
-            activeTimers = updated
-            if (anyFinishedNow) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                scope.launch {
-                    val tone = runCatching {
-                        ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
-                    }.getOrNull()
-                    if (tone != null) {
-                        try {
-                            runCatching { tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 450) }
-                            delay(500)
-                        } finally {
-                            runCatching { tone.release() }
-                        }
-                    }
-                }
-            }
-            if (updated.none { it.isRunning && it.remainingSeconds > 0 }) break
+            delay(250L)
+            syncTimersWithClock()
+            if (activeTimers.none { it.isRunning && it.remainingSeconds > 0 }) break
         }
     }
 
@@ -228,19 +369,19 @@ fun CookingModeDialog(
         val secs = minutes * 60
         val label = customLabel ?: "$minutes Min."
         val id = nextTimerId++
-        activeTimers = activeTimers + ActiveCookingTimer(
+        activeTimers = activeTimers + createRunningCookingTimer(
             id = id,
             label = label,
             totalSeconds = secs,
-            remainingSeconds = secs,
-            isRunning = true
+            nowMillis = System.currentTimeMillis()
         )
     }
 
     fun toggleTimerRunning(id: Long) {
+        val now = System.currentTimeMillis()
         activeTimers = activeTimers.map { timer ->
-            if (timer.id == id && timer.remainingSeconds > 0) {
-                timer.copy(isRunning = !timer.isRunning)
+            if (timer.id == id) {
+                toggleCookingTimerRunning(timer, now)
             } else {
                 timer
             }
@@ -249,11 +390,7 @@ fun CookingModeDialog(
 
     fun resetTimer(id: Long) {
         activeTimers = activeTimers.map { timer ->
-            if (timer.id == id) {
-                timer.copy(remainingSeconds = timer.totalSeconds, isRunning = false)
-            } else {
-                timer
-            }
+            if (timer.id == id) resetCookingTimer(timer) else timer
         }
     }
 

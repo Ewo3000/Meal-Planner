@@ -43,12 +43,19 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.mealplanner.app.data.local.IngredientDto
+import com.mealplanner.app.data.local.toDomain
+import com.mealplanner.app.data.local.toDto
 import com.mealplanner.app.data.media.AiDishImageGenerator
+import com.mealplanner.app.data.media.DishImageProcessor
 import com.mealplanner.app.data.media.ImportedJsonRecipe
 import com.mealplanner.app.data.media.RecipeJsonImporter
 import com.mealplanner.app.domain.model.Dish
@@ -57,8 +64,34 @@ import com.mealplanner.app.domain.model.IngredientItem
 import com.mealplanner.app.domain.model.SuggestedFridgeRecipe
 import com.mealplanner.app.domain.usecase.SuggestDishTagsUseCase
 import com.mealplanner.app.ui.common.DishFormFields
+import com.mealplanner.app.ui.common.commitPendingDishInputs
 import com.mealplanner.app.ui.cooking.CookingModeDialog
 import kotlinx.coroutines.launch
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+
+private val editorDraftJson = Json { ignoreUnknownKeys = true }
+
+private val IngredientListSaver: Saver<SnapshotStateList<IngredientItem>, String> = Saver(
+    save = { list ->
+        editorDraftJson.encodeToString(
+            ListSerializer(IngredientDto.serializer()),
+            list.map { it.toDto() }
+        )
+    },
+    restore = { raw ->
+        val restored = runCatching {
+            editorDraftJson.decodeFromString(ListSerializer(IngredientDto.serializer()), raw)
+                .map { it.toDomain() }
+        }.getOrDefault(emptyList())
+        mutableStateListOf<IngredientItem>().apply { addAll(restored) }
+    }
+)
+
+private val StringSetSaver: Saver<Set<String>, ArrayList<String>> = Saver(
+    save = { ArrayList(it) },
+    restore = { it.toSet() }
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -112,24 +145,25 @@ fun DishEditorBottomSheet(
         }
     }
 
-    var name by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    // All text/form/pending inputs survive Process Death via rememberSaveable (no imageBase64 in Bundle!)
+    var name by rememberSaveable {
         mutableStateOf(existingDish?.name ?: initialImportJson?.title ?: initialSuggestedRecipe?.title.orEmpty())
     }
-    val ingredients = remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    val ingredients = rememberSaveable(saver = IngredientListSaver) {
         mutableStateListOf<IngredientItem>().apply {
             addAll(existingDish?.ingredients ?: initialImportJson?.ingredients ?: initialSuggestedRecipe?.ingredients.orEmpty())
         }
     }
-    var selectedTags by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var selectedTags by rememberSaveable(stateSaver = StringSetSaver) {
         mutableStateOf(existingDish?.tags?.toSet() ?: initialAutoTags)
     }
-    var manuallyDismissedTags by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var manuallyDismissedTags by rememberSaveable(stateSaver = StringSetSaver) {
         mutableStateOf(emptySet<String>())
     }
-    var autoAppliedTags by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var autoAppliedTags by rememberSaveable(stateSaver = StringSetSaver) {
         mutableStateOf(initialAutoTags)
     }
-    var allowAutoTagging by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var allowAutoTagging by rememberSaveable {
         mutableStateOf(
             existingDish == null ||
                 initialImportUrl != null ||
@@ -138,46 +172,100 @@ fun DishEditorBottomSheet(
                 initialSuggestedRecipe != null
         )
     }
-    var imageBase64 by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
-        mutableStateOf(existingDish?.imageBase64)
-    }
-    var fallbackCategory by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var fallbackCategory by rememberSaveable {
         mutableStateOf(initialCategory)
     }
-    var manualCategorySelected by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var manualCategorySelected by rememberSaveable {
         mutableStateOf(existingDish != null)
     }
-    var prepTimeMinutesText by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var prepTimeMinutesText by rememberSaveable {
         mutableStateOf(
             (existingDish?.prepTimeMinutes ?: initialImportJson?.prepTimeMinutes ?: initialSuggestedRecipe?.prepTimeMinutes)
                 ?.toString()
                 .orEmpty()
         )
     }
-    var kcalText by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var kcalText by rememberSaveable {
         mutableStateOf(
             (existingDish?.kcal ?: initialImportJson?.kcal ?: initialSuggestedRecipe?.kcal)
                 ?.toString()
                 .orEmpty()
         )
     }
-    var proteinGramsText by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var proteinGramsText by rememberSaveable {
         mutableStateOf(
             (existingDish?.proteinGrams ?: initialImportJson?.proteinGrams ?: initialSuggestedRecipe?.proteinGrams)
                 ?.toString()
                 .orEmpty()
         )
     }
-    var recipeUrl by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var recipeUrl by rememberSaveable {
         mutableStateOf(existingDish?.recipeUrl.orEmpty())
     }
-    var instructions by remember(existingDish?.id, initialImportUrl, initialImportText, initialImportJson, initialSuggestedRecipe) {
+    var instructions by rememberSaveable {
         mutableStateOf(
             existingDish?.instructions
                 ?: initialImportJson?.instructions
                 ?: initialSuggestedRecipe?.instructions.orEmpty()
         )
     }
+
+    // Hoisted pending ingredient/tag & camera URI inputs (survive Process Death + auto-commit on Save)
+    var ingredientInput by rememberSaveable { mutableStateOf("") }
+    var amountInput by rememberSaveable { mutableStateOf("") }
+    var unitInput by rememberSaveable { mutableStateOf("") }
+    var isBasicInput by rememberSaveable { mutableStateOf(false) }
+    var customTagInput by rememberSaveable { mutableStateOf("") }
+    var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Image is NEVER placed in Bundle/SavedStateHandle — only its short draft cache file path is saved
+    var draftImageFilePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var imageExplicitlyRemoved by rememberSaveable { mutableStateOf(false) }
+    var imageBase64 by remember {
+        mutableStateOf(if (imageExplicitlyRemoved) null else existingDish?.imageBase64)
+    }
+
+    LaunchedEffect(draftImageFilePath) {
+        val path = draftImageFilePath
+        if (!path.isNullOrBlank() && imageBase64 == null && !imageExplicitlyRemoved) {
+            val restored = DishImageProcessor.readDraftBase64(path)
+            if (restored != null) {
+                imageBase64 = restored
+            }
+        }
+    }
+
+    LaunchedEffect(existingDish?.id) {
+        if (existingDish != null && draftImageFilePath == null && !imageExplicitlyRemoved && imageBase64 == null) {
+            imageBase64 = existingDish.imageBase64
+        }
+    }
+
+    fun updateDraftImage(encoded: String?) {
+        if (encoded.isNullOrBlank()) {
+            imageBase64 = null
+            imageExplicitlyRemoved = true
+            DishImageProcessor.deleteDraftImageFile(draftImageFilePath)
+            draftImageFilePath = null
+        } else {
+            imageBase64 = encoded
+            imageExplicitlyRemoved = false
+            val currentPath = draftImageFilePath
+            scope.launch {
+                val savedPath = DishImageProcessor.saveDraftBase64(context, encoded, currentPath)
+                if (savedPath != null) {
+                    draftImageFilePath = savedPath
+                }
+            }
+        }
+    }
+
+    fun cleanupDraftAndDismiss() {
+        DishImageProcessor.deleteDraftImageFile(draftImageFilePath)
+        draftImageFilePath = null
+        onDismiss()
+    }
+
     var jsonImportStatusMessage by remember(existingDish?.id, initialImportJson) {
         mutableStateOf<String?>(null)
     }
@@ -187,6 +275,7 @@ fun DishEditorBottomSheet(
     var isGeneratingJsonImage by remember(existingDish?.id, initialImportJson) {
         mutableStateOf(false)
     }
+    var isSubmitting by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showCookingMode by remember { mutableStateOf(false) }
 
@@ -207,7 +296,7 @@ fun DishEditorBottomSheet(
                 customPrompt = cleanPrompt
             ).onSuccess { encoded ->
                 if (imageBase64.isNullOrBlank()) {
-                    imageBase64 = encoded
+                    updateDraftImage(encoded)
                 }
             }.onFailure { err ->
                 jsonImportStatusMessage = err.localizedMessage ?: "KI-Bild konnte nicht generiert werden."
@@ -289,7 +378,7 @@ fun DishEditorBottomSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::cleanupDraftAndDismiss,
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = MaterialTheme.colorScheme.background,
@@ -350,7 +439,7 @@ fun DishEditorBottomSheet(
                             Text("KI-JSON einfügen", style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = ::cleanupDraftAndDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = "Schließen")
                     }
                 }
@@ -425,7 +514,7 @@ fun DishEditorBottomSheet(
                         }
                     },
                     imageBase64 = imageBase64,
-                    onImageBase64Change = { imageBase64 = it },
+                    onImageBase64Change = ::updateDraftImage,
                     fallbackCategory = fallbackCategory,
                     onFallbackCategoryChange = {
                         allowAutoTagging = true
@@ -453,6 +542,18 @@ fun DishEditorBottomSheet(
                     onRecipeUrlChange = { recipeUrl = it },
                     instructions = instructions,
                     onInstructionsChange = { instructions = it },
+                    ingredientInput = ingredientInput,
+                    onIngredientInputChange = { ingredientInput = it },
+                    amountInput = amountInput,
+                    onAmountInputChange = { amountInput = it },
+                    unitInput = unitInput,
+                    onUnitInputChange = { unitInput = it },
+                    isBasicInput = isBasicInput,
+                    onIsBasicInputChange = { isBasicInput = it },
+                    customTagInput = customTagInput,
+                    onCustomTagInputChange = { customTagInput = it },
+                    pendingCameraUriString = pendingCameraUriString,
+                    onPendingCameraUriStringChange = { pendingCameraUriString = it },
                     initialImportUrl = initialImportUrl,
                     initialImportText = initialImportText,
                     focusUrlImport = focusUrlImport,
@@ -474,6 +575,7 @@ fun DishEditorBottomSheet(
                 if (existingDish != null) {
                     OutlinedButton(
                         onClick = { showDeleteConfirm = true },
+                        enabled = !isSubmitting,
                         shape = CircleShape,
                         modifier = Modifier.height(48.dp)
                     ) {
@@ -485,11 +587,34 @@ fun DishEditorBottomSheet(
 
                 Button(
                     onClick = {
+                        if (isSubmitting) return@Button
+                        val trimmedName = name.trim()
+                        if (trimmedName.isEmpty()) {
+                            isSubmitting = false
+                            return@Button
+                        }
+                        isSubmitting = true
+                        val (finalIngredients, finalTags) = commitPendingDishInputs(
+                            ingredients = ingredients.toList(),
+                            selectedTags = selectedTags,
+                            ingredientInput = ingredientInput,
+                            amountInput = amountInput,
+                            unitInput = unitInput,
+                            isBasicInput = isBasicInput,
+                            customTagInput = customTagInput
+                        )
+                        ingredientInput = ""
+                        amountInput = ""
+                        unitInput = ""
+                        isBasicInput = false
+                        customTagInput = ""
+                        DishImageProcessor.deleteDraftImageFile(draftImageFilePath)
+                        draftImageFilePath = null
                         onSave(
                             existingDish?.id,
-                            name,
-                            ingredients.toList(),
-                            selectedTags.toList(),
+                            trimmedName,
+                            finalIngredients,
+                            finalTags,
                             imageBase64,
                             fallbackCategory,
                             prepTimeMinutesText.toIntOrNull(),
@@ -499,7 +624,7 @@ fun DishEditorBottomSheet(
                             instructions.trim()
                         )
                     },
-                    enabled = name.isNotBlank(),
+                    enabled = name.isNotBlank() && !isSubmitting,
                     shape = CircleShape,
                     modifier = Modifier
                         .weight(1f)
@@ -522,6 +647,8 @@ fun DishEditorBottomSheet(
                 TextButton(
                     onClick = {
                         showDeleteConfirm = false
+                        DishImageProcessor.deleteDraftImageFile(draftImageFilePath)
+                        draftImageFilePath = null
                         onDelete(existingDish.id)
                     }
                 ) {

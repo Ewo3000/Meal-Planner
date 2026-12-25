@@ -153,7 +153,8 @@ private enum class DishDetailSource {
 private data class ActiveDishDetail(
     val dishId: String,
     val sharedElementKey: String,
-    val source: DishDetailSource
+    val source: DishDetailSource,
+    val sessionId: Long = System.nanoTime()
 )
 
 val LocalFloatingNavBarPadding = compositionLocalOf { 0.dp }
@@ -368,6 +369,7 @@ fun MealPlannerApp(
     var activeLevelUpEvent by remember { mutableStateOf<ChefRewardEvent.LevelUp?>(null) }
     var activeDetail by remember { mutableStateOf<ActiveDishDetail?>(null) }
     var lastShownDetail by remember { mutableStateOf<ActiveDishDetail?>(null) }
+    var submittedShoppingSessionId by remember { mutableStateOf(-1L) }
     if (activeDetail != null) {
         lastShownDetail = activeDetail
     }
@@ -1031,6 +1033,7 @@ fun MealPlannerApp(
                     }
                 },
                 onStartCooking = { factor ->
+                    if (activeDetail == null) return@DishDetailOverlay
                     activeDetail = null
                     when (detail.source) {
                         DishDetailSource.PLANNER -> plannerViewModel.openCooking(detailDish, factor)
@@ -1039,6 +1042,7 @@ fun MealPlannerApp(
                     }
                 },
                 onEditClick = {
+                    if (activeDetail == null) return@DishDetailOverlay
                     activeDetail = null
                     when (detail.source) {
                         DishDetailSource.PLANNER -> plannerViewModel.openEditDish(detailDish)
@@ -1054,18 +1058,26 @@ fun MealPlannerApp(
                     DishDetailSource.PLANNER -> null
                     DishDetailSource.DISHES -> {
                         {
-                            activeDetail = null
-                            dishesViewModel.openScheduleDialog(detailDish)
+                            if (activeDetail != null) {
+                                activeDetail = null
+                                dishesViewModel.openScheduleDialog(detailDish)
+                            }
                         }
                     }
                     DishDetailSource.MATCH -> {
                         {
-                            activeDetail = null
-                            matchViewModel.openScheduleDialog(detailDish)
+                            if (activeDetail != null) {
+                                activeDetail = null
+                                matchViewModel.openScheduleDialog(detailDish)
+                            }
                         }
                     }
                 },
                 onAddIngredientsToShoppingList = { factor ->
+                    if (activeDetail == null || submittedShoppingSessionId == detail.sessionId) {
+                        return@DishDetailOverlay
+                    }
+                    submittedShoppingSessionId = detail.sessionId
                     activeDetail = null
                     when (detail.source) {
                         DishDetailSource.PLANNER -> dishesViewModel.addDishIngredientsToShoppingList(detailDish, factor)

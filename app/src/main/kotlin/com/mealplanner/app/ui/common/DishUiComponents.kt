@@ -78,6 +78,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -687,6 +688,59 @@ fun PartnerInitialsPill(
     }
 }
 
+internal fun parsePendingIngredientDraft(
+    ingredientInput: String,
+    amountInput: String,
+    unitInput: String,
+    isBasicInput: Boolean
+): List<IngredientItem> {
+    val raw = ingredientInput.trim()
+    if (raw.isEmpty()) return emptyList()
+    return if (amountInput.isBlank() && unitInput.isBlank()) {
+        IngredientParser.parseSmartPaste(raw, isBasic = isBasicInput)
+    } else {
+        listOf(
+            IngredientItem(
+                name = raw,
+                amount = amountInput.trim(),
+                unit = unitInput.trim(),
+                isBasic = isBasicInput,
+                category = IngredientCategoryMapper.detectCategory(raw)
+            )
+        )
+    }
+}
+
+internal fun commitPendingDishInputs(
+    ingredients: List<IngredientItem>,
+    selectedTags: Set<String>,
+    ingredientInput: String,
+    amountInput: String,
+    unitInput: String,
+    isBasicInput: Boolean,
+    customTagInput: String
+): Pair<List<IngredientItem>, List<String>> {
+    val pendingIngredients = parsePendingIngredientDraft(
+        ingredientInput = ingredientInput,
+        amountInput = amountInput,
+        unitInput = unitInput,
+        isBasicInput = isBasicInput
+    )
+    val finalIngredients = if (pendingIngredients.isNotEmpty()) {
+        ingredients + pendingIngredients
+    } else {
+        ingredients
+    }
+    val cleanedTag = customTagInput.trim()
+    val finalTags = buildList {
+        addAll(selectedTags)
+        if (cleanedTag.isNotEmpty() && selectedTags.none { it.equals(cleanedTag, ignoreCase = true) }) {
+            add(cleanedTag)
+        }
+    }
+    return finalIngredients to finalTags
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DishFormFields(
@@ -713,6 +767,18 @@ fun DishFormFields(
     onRecipeUrlChange: (String) -> Unit = {},
     instructions: String = "",
     onInstructionsChange: (String) -> Unit = {},
+    ingredientInput: String = "",
+    onIngredientInputChange: ((String) -> Unit)? = null,
+    amountInput: String = "",
+    onAmountInputChange: ((String) -> Unit)? = null,
+    unitInput: String = "",
+    onUnitInputChange: ((String) -> Unit)? = null,
+    isBasicInput: Boolean = false,
+    onIsBasicInputChange: ((Boolean) -> Unit)? = null,
+    customTagInput: String = "",
+    onCustomTagInputChange: ((String) -> Unit)? = null,
+    pendingCameraUriString: String? = null,
+    onPendingCameraUriStringChange: ((String?) -> Unit)? = null,
     initialImportUrl: String? = null,
     initialImportText: String? = null,
     focusUrlImport: Boolean = false,
@@ -723,18 +789,34 @@ fun DishFormFields(
     val scope = rememberCoroutineScope()
     val urlFocusRequester = remember { FocusRequester() }
 
-    var ingredientInput by remember { mutableStateOf("") }
-    var amountInput by remember { mutableStateOf("") }
-    var unitInput by remember { mutableStateOf("") }
-    var isBasicInput by remember { mutableStateOf(false) }
+    var fallbackIngredientInput by rememberSaveable { mutableStateOf("") }
+    var fallbackAmountInput by rememberSaveable { mutableStateOf("") }
+    var fallbackUnitInput by rememberSaveable { mutableStateOf("") }
+    var fallbackIsBasicInput by rememberSaveable { mutableStateOf(false) }
+    var fallbackCustomTagInput by rememberSaveable { mutableStateOf("") }
+    var fallbackPendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val activeIngredientInput = if (onIngredientInputChange != null) ingredientInput else fallbackIngredientInput
+    val setIngredientInput: (String) -> Unit = onIngredientInputChange ?: { fallbackIngredientInput = it }
+    val activeAmountInput = if (onAmountInputChange != null) amountInput else fallbackAmountInput
+    val setAmountInput: (String) -> Unit = onAmountInputChange ?: { fallbackAmountInput = it }
+    val activeUnitInput = if (onUnitInputChange != null) unitInput else fallbackUnitInput
+    val setUnitInput: (String) -> Unit = onUnitInputChange ?: { fallbackUnitInput = it }
+    val activeIsBasicInput = if (onIsBasicInputChange != null) isBasicInput else fallbackIsBasicInput
+    val setIsBasicInput: (Boolean) -> Unit = onIsBasicInputChange ?: { fallbackIsBasicInput = it }
+    val activeCustomTagInput = if (onCustomTagInputChange != null) customTagInput else fallbackCustomTagInput
+    val setCustomTagInput: (String) -> Unit = onCustomTagInputChange ?: { fallbackCustomTagInput = it }
+    val activePendingCameraUriString =
+        if (onPendingCameraUriStringChange != null) pendingCameraUriString else fallbackPendingCameraUriString
+    val setPendingCameraUriString: (String?) -> Unit =
+        onPendingCameraUriStringChange ?: { fallbackPendingCameraUriString = it }
 
     var isProcessingImage by remember { mutableStateOf(false) }
     var imageErrorMessage by remember { mutableStateOf<String?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var isImportingUrl by remember { mutableStateOf(false) }
     var importStatusMessage by remember { mutableStateOf<String?>(null) }
-    var showTextImport by remember { mutableStateOf(!initialImportText.isNullOrBlank()) }
-    var rawRecipeText by remember(initialImportText) { mutableStateOf(initialImportText.orEmpty()) }
+    var showTextImport by rememberSaveable { mutableStateOf(!initialImportText.isNullOrBlank()) }
+    var rawRecipeText by rememberSaveable(initialImportText) { mutableStateOf(initialImportText.orEmpty()) }
     var isImportingText by remember { mutableStateOf(false) }
     var textImportStatusMessage by remember { mutableStateOf<String?>(null) }
 
@@ -832,20 +914,27 @@ fun DishFormFields(
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        val uri = pendingCameraUri
-        pendingCameraUri = null
+        val uriString = activePendingCameraUriString
+        setPendingCameraUriString(null)
+        val uri = uriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
         if (success && uri != null) {
             isProcessingImage = true
             imageErrorMessage = null
             scope.launch {
-                val encoded = DishImageProcessor.compressUriToWebpBase64(context, uri)
-                if (encoded != null) {
-                    onImageBase64Change(encoded)
-                } else {
-                    imageErrorMessage = "Foto konnte nicht komprimiert werden."
+                try {
+                    val encoded = DishImageProcessor.compressUriToWebpBase64(context, uri)
+                    if (encoded != null) {
+                        onImageBase64Change(encoded)
+                    } else {
+                        imageErrorMessage = "Foto konnte nicht komprimiert werden."
+                    }
+                } finally {
+                    DishImageProcessor.deleteTempCameraUri(context, uri)
+                    isProcessingImage = false
                 }
-                isProcessingImage = false
             }
+        } else if (uri != null) {
+            DishImageProcessor.deleteTempCameraUri(context, uri)
         }
     }
 
@@ -868,28 +957,18 @@ fun DishFormFields(
     }
 
     fun submitIngredient() {
-        val raw = ingredientInput.trim()
-        if (raw.isEmpty()) return
-        val items = if (amountInput.isBlank() && unitInput.isBlank()) {
-            IngredientParser.parseSmartPaste(raw, isBasic = isBasicInput)
-        } else {
-            listOf(
-                IngredientItem(
-                    name = raw,
-                    amount = amountInput.trim(),
-                    unit = unitInput.trim(),
-                    isBasic = isBasicInput,
-                    category = IngredientCategoryMapper.detectCategory(raw)
-                )
-            )
-        }
-        if (items.isNotEmpty()) {
-            onAddIngredients(items)
-        }
-        ingredientInput = ""
-        amountInput = ""
-        unitInput = ""
-        isBasicInput = false
+        val items = parsePendingIngredientDraft(
+            ingredientInput = activeIngredientInput,
+            amountInput = activeAmountInput,
+            unitInput = activeUnitInput,
+            isBasicInput = activeIsBasicInput
+        )
+        if (items.isEmpty()) return
+        onAddIngredients(items)
+        setIngredientInput("")
+        setAmountInput("")
+        setUnitInput("")
+        setIsBasicInput(false)
     }
 
     Column(
@@ -1064,7 +1143,7 @@ fun DishFormFields(
                         onClick = {
                             imageErrorMessage = null
                             val uri = DishImageProcessor.createTempCameraUri(context)
-                            pendingCameraUri = uri
+                            setPendingCameraUriString(uri.toString())
                             cameraLauncher.launch(uri)
                         },
                         enabled = !isProcessingImage,
@@ -1414,20 +1493,19 @@ fun DishFormFields(
         }
 
         // 3. Tags
-        var customTags by remember { mutableStateOf(emptyList<String>()) }
-        var showCustomTagInput by remember { mutableStateOf(false) }
-        var customTagInput by remember { mutableStateOf("") }
+        var customTags by rememberSaveable { mutableStateOf(emptyList<String>()) }
+        var showCustomTagInput by rememberSaveable { mutableStateOf(activeCustomTagInput.isNotBlank()) }
 
         fun submitCustomTag() {
-            val cleaned = customTagInput.trim()
+            val cleaned = activeCustomTagInput.trim()
             if (cleaned.isNotEmpty()) {
                 if (cleaned !in DefaultDishTags.presets && cleaned !in customTags) {
                     customTags = customTags + cleaned
                 }
-                if (cleaned !in selectedTags) {
+                if (selectedTags.none { it.equals(cleaned, ignoreCase = true) }) {
                     onToggleTag(cleaned)
                 }
-                customTagInput = ""
+                setCustomTagInput("")
                 showCustomTagInput = false
             }
         }
@@ -1471,8 +1549,8 @@ fun DishFormFields(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedTextField(
-                            value = customTagInput,
-                            onValueChange = { customTagInput = it },
+                            value = activeCustomTagInput,
+                            onValueChange = setCustomTagInput,
                             label = { Text("Eigener Tag") },
                             placeholder = { Text("z. B. Sommer") },
                             singleLine = true,
@@ -1483,7 +1561,7 @@ fun DishFormFields(
                         )
                         FilledTonalIconButton(
                             onClick = { submitCustomTag() },
-                            enabled = customTagInput.isNotBlank()
+                            enabled = activeCustomTagInput.isNotBlank()
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = "Tag hinzufügen")
                         }
@@ -1595,8 +1673,8 @@ fun DishFormFields(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedTextField(
-                    value = ingredientInput,
-                    onValueChange = { ingredientInput = it },
+                    value = activeIngredientInput,
+                    onValueChange = setIngredientInput,
                     label = { Text("Zutaten (Smart-Paste oder einzeln)") },
                     placeholder = { Text("z. B. 250 g Tomaten, Basilikum") },
                     singleLine = false,
@@ -1608,7 +1686,7 @@ fun DishFormFields(
                 )
                 FilledTonalIconButton(
                     onClick = { submitIngredient() },
-                    enabled = ingredientInput.isNotBlank()
+                    enabled = activeIngredientInput.isNotBlank()
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = "Zutat hinzufügen")
                 }
@@ -1620,8 +1698,8 @@ fun DishFormFields(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedTextField(
-                    value = amountInput,
-                    onValueChange = { amountInput = it },
+                    value = activeAmountInput,
+                    onValueChange = setAmountInput,
                     label = { Text("Menge") },
                     placeholder = { Text("250") },
                     singleLine = true,
@@ -1629,8 +1707,8 @@ fun DishFormFields(
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedTextField(
-                    value = unitInput,
-                    onValueChange = { unitInput = it },
+                    value = activeUnitInput,
+                    onValueChange = setUnitInput,
                     label = { Text("Einheit") },
                     placeholder = { Text("g / Stück") },
                     singleLine = true,
@@ -1642,8 +1720,8 @@ fun DishFormFields(
                     modifier = Modifier.padding(end = 2.dp)
                 ) {
                     Checkbox(
-                        checked = isBasicInput,
-                        onCheckedChange = { isBasicInput = it }
+                        checked = activeIsBasicInput,
+                        onCheckedChange = setIsBasicInput
                     )
                     Text(
                         text = "Vorrat",

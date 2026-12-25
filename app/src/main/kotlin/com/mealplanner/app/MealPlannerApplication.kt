@@ -3,6 +3,7 @@ package com.mealplanner.app
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import com.mealplanner.app.data.media.DishImageProcessor
 import com.mealplanner.app.data.update.AppUpdateManager
 import com.mealplanner.app.di.AppContainer
 import com.mealplanner.app.reminder.MealReminderScheduler
@@ -51,6 +52,7 @@ class MealPlannerApplication : Application() {
         WidgetUpdateScheduler.schedulePeriodicSync(this)
         startupScope.launch {
             AppUpdateManager.cleanupOldUpdateFiles(this@MealPlannerApplication)
+            DishImageProcessor.cleanupOldCameraFiles(this@MealPlannerApplication)
             val prefs = runCatching { container.settingsRepository.preferences.first() }.getOrNull()
             if (prefs?.remindersEnabled == true) {
                 MealReminderScheduler.scheduleNext(

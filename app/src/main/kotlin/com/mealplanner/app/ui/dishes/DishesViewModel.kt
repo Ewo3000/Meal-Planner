@@ -1,8 +1,11 @@
 package com.mealplanner.app.ui.dishes
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.CreationExtras
 import com.mealplanner.app.data.firestore.FirestoreMealRepository
 import com.mealplanner.app.data.media.FridgeAiRecipeSuggester
 import com.mealplanner.app.data.media.ImportedJsonRecipe
@@ -46,6 +49,7 @@ private data class FridgeDraftState(
 
 private data class DishesModalState(
     val editingDish: Dish? = null,
+    val editingDishId: String? = null,
     val isEditorOpen: Boolean = false,
     val pendingImportUrl: String? = null,
     val pendingImportText: String? = null,
@@ -102,16 +106,37 @@ class DishesViewModel(
     private val fridgeMatch: FridgeMatchUseCase,
     weekFlow: StateFlow<LocalDate>,
     private val fridgeAiRecipeSuggester: FridgeAiRecipeSuggester = FridgeAiRecipeSuggester(),
-    private val suggestDishTags: SuggestDishTagsUseCase = SuggestDishTagsUseCase()
+    private val suggestDishTags: SuggestDishTagsUseCase = SuggestDishTagsUseCase(),
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
 ) : ViewModel() {
 
     private val query = MutableStateFlow("")
     private val selectedTags = MutableStateFlow<Set<String>>(emptySet())
     private val sortOrder = MutableStateFlow(DishSortOrder.LEAST_RECENTLY_EATEN)
     private val fridgeDraft = MutableStateFlow(FridgeDraftState())
-    private val modalState = MutableStateFlow(DishesModalState())
+    private val modalState = MutableStateFlow(
+        DishesModalState(
+            editingDishId = savedStateHandle.get<String>(KEY_EDITING_DISH_ID),
+            isEditorOpen = savedStateHandle.get<Boolean>(KEY_IS_EDITOR_OPEN) == true,
+            pendingImportUrl = savedStateHandle.get<String>(KEY_PENDING_IMPORT_URL),
+            pendingImportText = savedStateHandle.get<String>(KEY_PENDING_IMPORT_TEXT),
+            focusUrlImport = savedStateHandle.get<Boolean>(KEY_FOCUS_URL_IMPORT) == true
+        )
+    )
     private var aiSuggestionJob: Job? = null
     private var lastAddedManualItemIds: List<String> = emptyList()
+    private var isSavingDish = false
+    private var isSchedulingSuggestedRecipe = false
+
+    private fun updateModalState(transform: (DishesModalState) -> DishesModalState) {
+        val updated = transform(modalState.value)
+        modalState.value = updated
+        savedStateHandle[KEY_IS_EDITOR_OPEN] = updated.isEditorOpen
+        savedStateHandle[KEY_EDITING_DISH_ID] = updated.editingDishId
+        savedStateHandle[KEY_PENDING_IMPORT_URL] = updated.pendingImportUrl
+        savedStateHandle[KEY_PENDING_IMPORT_TEXT] = updated.pendingImportText
+        savedStateHandle[KEY_FOCUS_URL_IMPORT] = updated.focusUrlImport
+    }
 
     private val _events = MutableSharedFlow<DishesEvent>()
     val events: SharedFlow<DishesEvent> = _events.asSharedFlow()
@@ -174,6 +199,9 @@ class DishesViewModel(
             .distinctBy { IngredientNameNormalizer.canonicalKey(it) }
             .take(14)
 
+        val resolvedEditingDish = modals.editingDish
+            ?: modals.editingDishId?.let { id -> dishesById[id] }
+
         DishesUiState(
             query = q,
             selectedTags = tags,
@@ -185,7 +213,7 @@ class DishesViewModel(
             filteredDishes = finalDishes,
             availableTags = dishes.flatMap { it.tags }.distinct().sorted(),
             selectedWeekStart = weekStart,
-            editingDish = modals.editingDish,
+            editingDish = resolvedEditingDish,
             isEditorOpen = modals.isEditorOpen,
             pendingImportUrl = modals.pendingImportUrl,
             pendingImportText = modals.pendingImportText,
@@ -308,60 +336,72 @@ class DishesViewModel(
     }
 
     fun openSuggestedRecipeInEditor(recipe: SuggestedFridgeRecipe) {
-        modalState.value = modalState.value.copy(
-            editingDish = null,
-            pendingImportUrl = null,
-            pendingImportText = null,
-            pendingImportJson = null,
-            pendingSuggestedRecipe = recipe,
-            focusUrlImport = false,
-            isEditorOpen = true
-        )
+        updateModalState {
+            it.copy(
+                editingDish = null,
+                editingDishId = null,
+                pendingImportUrl = null,
+                pendingImportText = null,
+                pendingImportJson = null,
+                pendingSuggestedRecipe = recipe,
+                focusUrlImport = false,
+                isEditorOpen = true
+            )
+        }
     }
 
     fun openUrlImportEditor() {
-        modalState.value = modalState.value.copy(
-            editingDish = null,
-            pendingImportUrl = null,
-            pendingImportText = null,
-            pendingImportJson = null,
-            pendingSuggestedRecipe = null,
-            focusUrlImport = true,
-            isEditorOpen = true
-        )
+        updateModalState {
+            it.copy(
+                editingDish = null,
+                editingDishId = null,
+                pendingImportUrl = null,
+                pendingImportText = null,
+                pendingImportJson = null,
+                pendingSuggestedRecipe = null,
+                focusUrlImport = true,
+                isEditorOpen = true
+            )
+        }
     }
 
     fun scheduleSuggestedRecipeDirectly(recipe: SuggestedFridgeRecipe) {
+        val cleanTitle = recipe.title.trim()
+        if (cleanTitle.isEmpty()) return
+        if (isSchedulingSuggestedRecipe) return
+        isSchedulingSuggestedRecipe = true
         viewModelScope.launch {
-            val cleanTitle = recipe.title.trim()
-            if (cleanTitle.isEmpty()) return@launch
-            val existing = uiState.value.allDishes.firstOrNull {
-                it.name.trim().equals(cleanTitle, ignoreCase = true)
-            }
-            val targetDish = existing ?: run {
-                val categoryKey = DishCategory.inferFrom(cleanTitle).key
-                val autoTags = suggestDishTags(
-                    dishName = cleanTitle,
-                    ingredients = recipe.ingredients,
-                    fallbackCategory = categoryKey,
-                    prepTimeMinutes = recipe.prepTimeMinutes,
-                    proteinGrams = recipe.proteinGrams
-                ).toList()
-                repository.upsertDish(
-                    Dish(
-                        id = "",
-                        name = cleanTitle,
+            try {
+                val existing = uiState.value.allDishes.firstOrNull {
+                    it.name.trim().equals(cleanTitle, ignoreCase = true)
+                }
+                val targetDish = existing ?: run {
+                    val categoryKey = DishCategory.inferFrom(cleanTitle).key
+                    val autoTags = suggestDishTags(
+                        dishName = cleanTitle,
                         ingredients = recipe.ingredients,
-                        tags = autoTags,
                         fallbackCategory = categoryKey,
                         prepTimeMinutes = recipe.prepTimeMinutes,
-                        kcal = recipe.kcal,
-                        proteinGrams = recipe.proteinGrams,
-                        instructions = recipe.instructions.trim()
+                        proteinGrams = recipe.proteinGrams
+                    ).toList()
+                    repository.upsertDish(
+                        Dish(
+                            id = "",
+                            name = cleanTitle,
+                            ingredients = recipe.ingredients,
+                            tags = autoTags,
+                            fallbackCategory = categoryKey,
+                            prepTimeMinutes = recipe.prepTimeMinutes,
+                            kcal = recipe.kcal,
+                            proteinGrams = recipe.proteinGrams,
+                            instructions = recipe.instructions.trim()
+                        )
                     )
-                )
+                }
+                updateModalState { it.copy(dishToSchedule = targetDish) }
+            } finally {
+                isSchedulingSuggestedRecipe = false
             }
-            modalState.value = modalState.value.copy(dishToSchedule = targetDish)
         }
     }
 
@@ -430,15 +470,18 @@ class DishesViewModel(
     }
 
     fun openNewDishEditor() {
-        modalState.value = modalState.value.copy(
-            editingDish = null,
-            pendingImportUrl = null,
-            pendingImportText = null,
-            pendingImportJson = null,
-            pendingSuggestedRecipe = null,
-            focusUrlImport = false,
-            isEditorOpen = true
-        )
+        updateModalState {
+            it.copy(
+                editingDish = null,
+                editingDishId = null,
+                pendingImportUrl = null,
+                pendingImportText = null,
+                pendingImportJson = null,
+                pendingSuggestedRecipe = null,
+                focusUrlImport = false,
+                isEditorOpen = true
+            )
+        }
     }
 
     fun openImportFromUrl(url: String) {
@@ -446,59 +489,71 @@ class DishesViewModel(
     }
 
     fun openImportFromShare(url: String?, text: String?) {
-        modalState.value = modalState.value.copy(
-            editingDish = null,
-            pendingImportUrl = url,
-            pendingImportText = text,
-            pendingImportJson = null,
-            pendingSuggestedRecipe = null,
-            focusUrlImport = false,
-            isEditorOpen = true
-        )
+        updateModalState {
+            it.copy(
+                editingDish = null,
+                editingDishId = null,
+                pendingImportUrl = url,
+                pendingImportText = text,
+                pendingImportJson = null,
+                pendingSuggestedRecipe = null,
+                focusUrlImport = false,
+                isEditorOpen = true
+            )
+        }
     }
 
     fun openImportFromJson(recipe: ImportedJsonRecipe) {
-        modalState.value = modalState.value.copy(
-            editingDish = null,
-            pendingImportUrl = null,
-            pendingImportText = null,
-            pendingImportJson = recipe,
-            pendingSuggestedRecipe = null,
-            focusUrlImport = false,
-            isEditorOpen = true
-        )
+        updateModalState {
+            it.copy(
+                editingDish = null,
+                editingDishId = null,
+                pendingImportUrl = null,
+                pendingImportText = null,
+                pendingImportJson = recipe,
+                pendingSuggestedRecipe = null,
+                focusUrlImport = false,
+                isEditorOpen = true
+            )
+        }
     }
 
     fun openDishEditor(dish: Dish) {
-        modalState.value = modalState.value.copy(
-            editingDish = dish,
-            pendingImportUrl = null,
-            pendingImportText = null,
-            pendingImportJson = null,
-            pendingSuggestedRecipe = null,
-            focusUrlImport = false,
-            isEditorOpen = true
-        )
+        updateModalState {
+            it.copy(
+                editingDish = dish,
+                editingDishId = dish.id,
+                pendingImportUrl = null,
+                pendingImportText = null,
+                pendingImportJson = null,
+                pendingSuggestedRecipe = null,
+                focusUrlImport = false,
+                isEditorOpen = true
+            )
+        }
     }
 
     fun closeDishEditor() {
-        modalState.value = modalState.value.copy(
-            isEditorOpen = false,
-            editingDish = null,
-            pendingImportUrl = null,
-            pendingImportText = null,
-            pendingImportJson = null,
-            pendingSuggestedRecipe = null,
-            focusUrlImport = false
-        )
+        updateModalState {
+            it.copy(
+                isEditorOpen = false,
+                editingDish = null,
+                editingDishId = null,
+                pendingImportUrl = null,
+                pendingImportText = null,
+                pendingImportJson = null,
+                pendingSuggestedRecipe = null,
+                focusUrlImport = false
+            )
+        }
     }
 
     fun openCooking(dish: Dish) {
-        modalState.value = modalState.value.copy(cookingDish = dish)
+        updateModalState { it.copy(cookingDish = dish) }
     }
 
     fun closeCooking() {
-        modalState.value = modalState.value.copy(cookingDish = null)
+        updateModalState { it.copy(cookingDish = null) }
     }
 
     fun saveDish(
@@ -515,27 +570,38 @@ class DishesViewModel(
         recipeUrl: String? = null,
         instructions: String = ""
     ) {
-        if (name.isBlank()) return
-        val existingCraved = modalState.value.editingDish?.cravedBy.orEmpty()
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return
+        if (isSavingDish) return
+        isSavingDish = true
+
+        val resolvedId = existingId?.takeIf { it.isNotBlank() } ?: modalState.value.editingDishId
+        val existingDish = modalState.value.editingDish ?: resolvedId?.let { uiState.value.dishesById[it] }
+        val existingCraved = existingDish?.cravedBy.orEmpty()
+        val resolvedLastEaten = lastEatenDate ?: existingDish?.lastEatenDate
         closeDishEditor()
         viewModelScope.launch {
-            repository.upsertDish(
-                Dish(
-                    id = existingId.orEmpty(),
-                    name = name.trim(),
-                    ingredients = ingredients,
-                    tags = tags,
-                    lastEatenDate = lastEatenDate,
-                    imageBase64 = imageBase64,
-                    fallbackCategory = fallbackCategory,
-                    prepTimeMinutes = prepTimeMinutes,
-                    kcal = kcal,
-                    proteinGrams = proteinGrams,
-                    recipeUrl = recipeUrl,
-                    instructions = instructions,
-                    cravedBy = existingCraved
+            try {
+                repository.upsertDish(
+                    Dish(
+                        id = resolvedId.orEmpty(),
+                        name = cleanName,
+                        ingredients = ingredients,
+                        tags = tags,
+                        lastEatenDate = resolvedLastEaten,
+                        imageBase64 = imageBase64,
+                        fallbackCategory = fallbackCategory,
+                        prepTimeMinutes = prepTimeMinutes,
+                        kcal = kcal,
+                        proteinGrams = proteinGrams,
+                        recipeUrl = recipeUrl,
+                        instructions = instructions,
+                        cravedBy = existingCraved
+                    )
                 )
-            )
+            } finally {
+                isSavingDish = false
+            }
         }
     }
 
@@ -576,8 +642,27 @@ class DishesViewModel(
     }
 
     companion object {
+        private const val KEY_IS_EDITOR_OPEN = "dishes_editor_open"
+        private const val KEY_EDITING_DISH_ID = "dishes_editing_dish_id"
+        private const val KEY_PENDING_IMPORT_URL = "dishes_pending_import_url"
+        private const val KEY_PENDING_IMPORT_TEXT = "dishes_pending_import_text"
+        private const val KEY_FOCUS_URL_IMPORT = "dishes_focus_url_import"
+
         fun factory(container: AppContainer): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
+                    return DishesViewModel(
+                        repository = container.mealRepository,
+                        filterSortDishes = container.filterSortDishesUseCase,
+                        fridgeMatch = container.fridgeMatchUseCase,
+                        weekFlow = container.selectedWeekStart,
+                        fridgeAiRecipeSuggester = container.fridgeAiRecipeSuggester,
+                        suggestDishTags = container.suggestDishTagsUseCase,
+                        savedStateHandle = extras.createSavedStateHandle()
+                    ) as T
+                }
+
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     return DishesViewModel(
@@ -586,7 +671,8 @@ class DishesViewModel(
                         fridgeMatch = container.fridgeMatchUseCase,
                         weekFlow = container.selectedWeekStart,
                         fridgeAiRecipeSuggester = container.fridgeAiRecipeSuggester,
-                        suggestDishTags = container.suggestDishTagsUseCase
+                        suggestDishTags = container.suggestDishTagsUseCase,
+                        savedStateHandle = SavedStateHandle()
                     ) as T
                 }
             }

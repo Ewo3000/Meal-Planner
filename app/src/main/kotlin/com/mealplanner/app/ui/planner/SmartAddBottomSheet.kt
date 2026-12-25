@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,6 +82,7 @@ import com.mealplanner.app.ui.common.DishMetaBadgesRow
 import com.mealplanner.app.ui.common.DishThumbnail
 import com.mealplanner.app.ui.common.PastelTagChip
 import com.mealplanner.app.ui.common.PillFilterChip
+import com.mealplanner.app.ui.common.commitPendingDishInputs
 import com.mealplanner.app.ui.common.cravingMatchBorder
 import kotlin.math.abs
 
@@ -151,6 +153,13 @@ fun SmartAddBottomSheet(
     var proteinGramsText by remember(slotRef) { mutableStateOf("") }
     var recipeUrl by remember(slotRef) { mutableStateOf("") }
     var instructions by remember(slotRef) { mutableStateOf("") }
+    var ingredientInput by rememberSaveable(slotRef.date.toString(), slotRef.slotType.name) { mutableStateOf("") }
+    var amountInput by rememberSaveable(slotRef.date.toString(), slotRef.slotType.name) { mutableStateOf("") }
+    var unitInput by rememberSaveable(slotRef.date.toString(), slotRef.slotType.name) { mutableStateOf("") }
+    var isBasicInput by rememberSaveable(slotRef.date.toString(), slotRef.slotType.name) { mutableStateOf(false) }
+    var customTagInput by rememberSaveable(slotRef.date.toString(), slotRef.slotType.name) { mutableStateOf("") }
+    var pendingCameraUriString by rememberSaveable(slotRef.date.toString(), slotRef.slotType.name) { mutableStateOf<String?>(null) }
+    var isSubmittingCreate by remember(slotRef) { mutableStateOf(false) }
 
     LaunchedEffect(
         isCreateMode,
@@ -407,6 +416,12 @@ fun SmartAddBottomSheet(
                             proteinGramsText = ""
                             recipeUrl = ""
                             instructions = ""
+                            ingredientInput = ""
+                            amountInput = ""
+                            unitInput = ""
+                            isBasicInput = false
+                            customTagInput = ""
+                            isSubmittingCreate = false
                             isCreateMode = true
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -551,7 +566,19 @@ fun SmartAddBottomSheet(
                         recipeUrl = recipeUrl,
                         onRecipeUrlChange = { recipeUrl = it },
                         instructions = instructions,
-                        onInstructionsChange = { instructions = it }
+                        onInstructionsChange = { instructions = it },
+                        ingredientInput = ingredientInput,
+                        onIngredientInputChange = { ingredientInput = it },
+                        amountInput = amountInput,
+                        onAmountInputChange = { amountInput = it },
+                        unitInput = unitInput,
+                        onUnitInputChange = { unitInput = it },
+                        isBasicInput = isBasicInput,
+                        onIsBasicInputChange = { isBasicInput = it },
+                        customTagInput = customTagInput,
+                        onCustomTagInputChange = { customTagInput = it },
+                        pendingCameraUriString = pendingCameraUriString,
+                        onPendingCameraUriStringChange = { pendingCameraUriString = it }
                     )
 
                     CookForTwoDaysToggleRow(
@@ -582,10 +609,31 @@ fun SmartAddBottomSheet(
 
                 Button(
                     onClick = {
+                        if (isSubmittingCreate) return@Button
+                        val trimmedName = newDishName.trim()
+                        if (trimmedName.isEmpty()) {
+                            isSubmittingCreate = false
+                            return@Button
+                        }
+                        isSubmittingCreate = true
+                        val (finalIngredients, finalTags) = commitPendingDishInputs(
+                            ingredients = newIngredients.toList(),
+                            selectedTags = newTags,
+                            ingredientInput = ingredientInput,
+                            amountInput = amountInput,
+                            unitInput = unitInput,
+                            isBasicInput = isBasicInput,
+                            customTagInput = customTagInput
+                        )
+                        ingredientInput = ""
+                        amountInput = ""
+                        unitInput = ""
+                        isBasicInput = false
+                        customTagInput = ""
                         onCreateAndAssignDish(
-                            newDishName,
-                            newIngredients.toList(),
-                            newTags.toList(),
+                            trimmedName,
+                            finalIngredients,
+                            finalTags,
                             newImageBase64,
                             newFallbackCategory,
                             prepTimeMinutesText.toIntOrNull(),
@@ -598,7 +646,7 @@ fun SmartAddBottomSheet(
                             isLeftover
                         )
                     },
-                    enabled = newDishName.isNotBlank(),
+                    enabled = newDishName.isNotBlank() && !isSubmittingCreate,
                     shape = CircleShape,
                     modifier = Modifier
                         .fillMaxWidth()
